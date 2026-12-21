@@ -58,8 +58,14 @@ func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	if cfg.Proxy.Type != TypeSocks {
+		t.Errorf("proxy type = %q, want %q", cfg.Proxy.Type, TypeSocks)
+	}
 	if cfg.Interface.Device != "tun0" {
 		t.Errorf("device = %q, want tun0", cfg.Interface.Device)
+	}
+	if len(cfg.Interface.CustomRoutes) != 0 {
+		t.Errorf("custom routes = %#v, want empty", cfg.Interface.CustomRoutes)
 	}
 	if cfg.Interface.Metric != 512 {
 		t.Errorf("metric = %d, want 512", cfg.Interface.Metric)
@@ -71,6 +77,9 @@ func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
 	}
 	if cfg.Socks.Proto != ProtoSocks {
 		t.Errorf("socks proto = %q, want %q", cfg.Socks.Proto, ProtoSocks)
+	}
+	if cfg.Socks.Port != 1080 {
+		t.Errorf("socks port = %d, want 1080", cfg.Socks.Port)
 	}
 	if cfg.SSH.Port != 22 {
 		t.Errorf("ssh port = %d, want 22", cfg.SSH.Port)
@@ -116,8 +125,8 @@ socks:
   proto: invalid
 `)
 	_, err := New(socksPath)
-	if !errors.Is(err, ErrProtoContains) {
-		t.Fatalf("New() error = %v, want ErrProtoContains", err)
+	if !errors.Is(err, ErrUnsupportedProto) {
+		t.Fatalf("New() error = %v, want ErrUnsupportedProto", err)
 	}
 }
 
@@ -131,6 +140,26 @@ func TestNewValidatesProxyAndDNS(t *testing.T) {
 			name:    "unsupported proxy",
 			content: "proxy:\n  type: unknown\n",
 			want:    "unsupported proxy type",
+		},
+		{
+			name:    "negative interface metric",
+			content: "proxy:\n  type: socks\ninterface:\n  metric: -1\n",
+			want:    "interface.metric",
+		},
+		{
+			name:    "negative interface sleep",
+			content: "proxy:\n  type: socks\ninterface:\n  sleep: -1\n",
+			want:    "interface.sleep",
+		},
+		{
+			name:    "invalid socks port",
+			content: "proxy:\n  type: socks\nsocks:\n  port: 70000\n",
+			want:    "socks.port",
+		},
+		{
+			name:    "invalid ssh port",
+			content: "proxy:\n  type: ssh\nssh:\n  port: 70000\n",
+			want:    "ssh.port",
 		},
 		{
 			name:    "dns without listen",
@@ -319,6 +348,44 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if loaded.DNS.Enable {
 		t.Error("dns.enable should stay false after round trip")
+	}
+}
+
+func TestNewResolvesSocksAndSSHLiteralHosts(t *testing.T) {
+	socksPath := writeConfig(t, "proxy:\n  type: socks\nsocks:\n  host: 1.3.3.7\n")
+	socksCfg, err := New(socksPath)
+	if err != nil {
+		t.Fatalf("socks New() error = %v", err)
+	}
+	if socksCfg.Socks.IP != "1.3.3.7" {
+		t.Fatalf("socks IP = %q, want 1.3.3.7", socksCfg.Socks.IP)
+	}
+
+	sshPath := writeConfig(t, "proxy:\n  type: ssh\nssh:\n  host: 1.3.3.8\n")
+	sshCfg, err := New(sshPath)
+	if err != nil {
+		t.Fatalf("ssh New() error = %v", err)
+	}
+	if sshCfg.SSH.IP != "1.3.3.8" {
+		t.Fatalf("ssh IP = %q, want 1.3.3.8", sshCfg.SSH.IP)
+	}
+}
+
+func TestNewResolvesChiselLiteralHost(t *testing.T) {
+	path := writeConfig(t, `proxy:
+  type: chisel
+chisel:
+  server: https://1.1.1.1
+`)
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if cfg.Chisel.IP != "1.1.1.1" {
+		t.Fatalf("chisel IP = %q, want 1.1.1.1", cfg.Chisel.IP)
+	}
+	if got := cfg.DNS.Records["1.1.1.1"]; got != "" {
+		t.Fatalf("IP literal must not be added as a DNS record, got %q", got)
 	}
 }
 

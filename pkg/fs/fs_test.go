@@ -70,3 +70,29 @@ func TestCopyFileRejectsDirectory(t *testing.T) {
 		t.Fatal("CopyFile(directory) error = nil, want error")
 	}
 }
+
+func TestCopyFileSameSourceAndDestination(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "binary")
+	content := []byte("binary contents")
+	if err := os.WriteFile(path, content, 0o755); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+
+	if err := CopyFile(path, path); err != nil {
+		t.Fatalf("CopyFile(same) error = %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	if string(data) != string(content) {
+		t.Fatalf("data = %q, want %q", data, content)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat file: %v", err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("mode = %o, want 755", info.Mode().Perm())
+	}
+}

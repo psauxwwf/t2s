@@ -14,6 +14,7 @@ import (
 type sshBackend struct {
 	username  string
 	host      string
+	ip        string
 	args      []string
 	port      int
 	localPort int
@@ -24,6 +25,7 @@ func newSSH(cfg *config.Config) Backend {
 	return &sshBackend{
 		username:  cfg.SSH.Username,
 		host:      cfg.SSH.Host,
+		ip:        cfg.SSH.IP,
 		args:      cfg.SSH.Args,
 		port:      cfg.SSH.Port,
 		localPort: cfg.RelayPort,
@@ -39,7 +41,7 @@ func newSSH(cfg *config.Config) Backend {
 	}
 }
 
-func (s *sshBackend) Host() string { return s.host }
+func (s *sshBackend) Host() string { return bypassHost(s.host, s.ip) }
 
 func (s *sshBackend) Run(ctx context.Context) <-chan error {
 	errch := s.tunnel.start(ctx)

@@ -34,8 +34,11 @@ func TestProxyURL(t *testing.T) {
 	}{
 		{"socks", "socks5", "", "", "127.0.0.1", "", 1080, "socks5://127.0.0.1:1080"},
 		{"http", "http", "u", "p", "127.0.0.1", "", 8080, "http://u:p@127.0.0.1:8080"},
-		{"with auth", "socks5", "u", "p", "1.3.3.7", "nodelay=true", 1080, "socks5://u:p@1.3.3.7:1080/nodelay=true"},
-		{"proto only auth fields", "ss", "u", "", "1.3.3.7", "", 1080, "ss://1.3.3.7:1080"},
+		{"with auth and args", "socks5", "u", "p", "1.3.3.7", "nodelay=true", 1080, "socks5://u:p@1.3.3.7:1080?nodelay=true"},
+		{"args leading question mark", "relay", "u", "p", "1.3.3.7", "?nodelay=true", 1080, "relay://u:p@1.3.3.7:1080?nodelay=true"},
+		{"encodes credentials", "socks5", "u@ser", "p:a/ss", "127.0.0.1", "", 1080, "socks5://u%40ser:p%3Aa%2Fss@127.0.0.1:1080"},
+		{"ipv6 host", "socks5", "", "", "2001:db8::1", "", 1080, "socks5://[2001:db8::1]:1080"},
+		{"username only", "ss", "DUMMY", "", "1.3.3.7", "", 1080, "ss://DUMMY:@1.3.3.7:1080"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -49,6 +52,34 @@ func TestProxyURL(t *testing.T) {
 func TestNewValidatesProxyType(t *testing.T) {
 	if _, err := New(&config.Config{Proxy: config.Proxy{Type: "unknown"}}, testLogger()); err == nil {
 		t.Fatal("New() error = nil, want unsupported proxy error")
+	}
+}
+
+func TestBackendsUseResolvedBypassHost(t *testing.T) {
+	socks := newSocks(&config.Config{
+		Interface: config.Interface{Device: "tun0"},
+		Socks: config.Socks{
+			Proto: "socks5",
+			Host:  "proxy.example",
+			IP:    "203.0.113.5",
+			Port:  1080,
+		},
+	})
+	if got := socks.Host(); got != "203.0.113.5" {
+		t.Errorf("socks Host() = %q, want 203.0.113.5", got)
+	}
+
+	ssh := newSSH(&config.Config{
+		Interface: config.Interface{Device: "tun0"},
+		SSH: config.SSH{
+			Host: "ssh.example",
+			IP:   "203.0.113.6",
+			Port: 2222,
+		},
+		RelayPort: 12345,
+	})
+	if got := ssh.Host(); got != "203.0.113.6" {
+		t.Errorf("ssh Host() = %q, want 203.0.113.6", got)
 	}
 }
 

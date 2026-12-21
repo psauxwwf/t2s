@@ -26,6 +26,14 @@ type gateway struct {
 	address string
 }
 
+func (g gateway) endpointArgs() []string {
+	var args []string
+	if g.address != "" {
+		args = append(args, "via", g.address)
+	}
+	return append(args, "dev", g.device)
+}
+
 type ipro struct {
 	route        []string
 	metric       int
@@ -40,7 +48,7 @@ func getIpro(metricDefault int, logger *slog.Logger) (*ipro, error) {
 		return nil, err
 	}
 	fields := strings.Fields(strings.TrimSpace(line))
-	if len(fields) < 4 {
+	if len(fields) < 3 {
 		return nil, fmt.Errorf("default gateway line is too short: %q", line)
 	}
 
@@ -71,9 +79,6 @@ func getDefaultGateway(fields []string) (gateway, error) {
 			}
 		}
 	}
-	if g.address == "" {
-		return g, fmt.Errorf("default gateway address not found in %q", strings.Join(fields, " "))
-	}
 	if g.device == "" {
 		return g, fmt.Errorf("default gateway device not found in %q", strings.Join(fields, " "))
 	}
@@ -90,7 +95,7 @@ func getMetric(fields []string, metric int, logger *slog.Logger) (int, bool) {
 		}
 		existing, err := strconv.Atoi(fields[i+1])
 		if err == nil && metric >= existing {
-			adjusted := existing / 2
+			adjusted := max(existing/2, 1)
 			logger.Warn("metric adjusted", "default_metric", metric, "existing_metric", existing, "set_metric", adjusted)
 			return adjusted, true
 		}

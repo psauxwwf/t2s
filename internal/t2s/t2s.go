@@ -249,7 +249,8 @@ func (t *Tunnel) customRouteFunc(action string) error {
 func (t *Tunnel) addRoutes() error {
 	var errs []error
 	for _, cidr := range t.exclude {
-		if _, err := shell.New("ip", "ro", "add", cidr, "via", t.ipro.defgate.address, "dev", t.ipro.defgate.device).Run(); err != nil {
+		args := append([]string{"ro", "add", cidr}, t.ipro.defgate.endpointArgs()...)
+		if _, err := shell.New("ip", args...).Run(); err != nil {
 			errs = append(errs, fmt.Errorf("add route %s via %s: %w", cidr, t.ipro.defgate.device, err))
 		}
 	}
@@ -265,7 +266,8 @@ func (t *Tunnel) addRoutes() error {
 	if t.tun.Host() == "" {
 		return nil
 	}
-	if _, err := shell.New("ip", "ro", "add", t.tun.Host(), "via", t.ipro.defgate.address, "dev", t.ipro.defgate.device).Run(); err != nil {
+	args := append([]string{"ro", "add", t.tun.Host()}, t.ipro.defgate.endpointArgs()...)
+	if _, err := shell.New("ip", args...).Run(); err != nil {
 		return fmt.Errorf("add route %s via %s: %w", t.tun.Host(), t.ipro.defgate.device, err)
 	}
 	return nil

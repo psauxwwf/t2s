@@ -180,6 +180,9 @@ socks:
 
 ### GOST relay (`proto: relay`)
 
+`socks.args` is appended to the tun2socks proxy URL as a query string
+(`?nodelay=true`); supported keys depend on the backend protocol.
+
 ```yaml
 proxy:
   type: socks

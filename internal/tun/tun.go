@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
+	"strconv"
+	"strings"
 	"sync"
 	_ "unsafe"
 
@@ -115,14 +118,23 @@ func (t *tunnel) Stop() error {
 	return t.stopErr
 }
 
+func bypassHost(host, ip string) string {
+	if ip != "" {
+		return ip
+	}
+	return host
+}
+
 func proxyURL(proto, username, password, host, args string, port int) string {
-	var s = fmt.Sprintf("%s://", proto)
-	if username != "" && password != "" {
-		s += fmt.Sprintf("%s:%s@", username, password)
+	u := url.URL{
+		Scheme: proto,
+		Host:   net.JoinHostPort(host, strconv.Itoa(port)),
 	}
-	s += fmt.Sprintf("%s:%d", host, port)
-	if args != "" {
-		s += fmt.Sprintf("/%s", args)
+	if username != "" || password != "" {
+		u.User = url.UserPassword(username, password)
 	}
-	return s
+	if args = strings.TrimPrefix(args, "?"); args != "" {
+		u.RawQuery = args
+	}
+	return u.String()
 }

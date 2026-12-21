@@ -61,6 +61,8 @@ tasks:
         -gcflags="{{.GCFLAGS}}"
         -o {{.APP_BIN | quote}}
         ./cmd/{{.APP}}
+      - strip {{.APP_BIN | quote}}
+      - objcopy --strip-unneeded {{.APP_BIN | quote}}
 
   e2e:
     desc: Run Docker end-to-end tests for all tunnel backends

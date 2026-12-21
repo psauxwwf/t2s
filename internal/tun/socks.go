@@ -8,7 +8,7 @@ func newSocks(cfg *config.Config) Backend {
 		cfg.Socks.Proto,
 		cfg.Socks.Username,
 		cfg.Socks.Password,
-		cfg.Socks.Host,
+		bypassHost(cfg.Socks.Host, cfg.Socks.IP),
 		cfg.Socks.Args,
 		cfg.Socks.Port,
 	)

@@ -13,11 +13,3 @@ func ExampleGetDomain() {
 	// chisel.example.com
 	// 1.1.1.1
 }
-
-func ExampleToIP() {
-	fmt.Println(netutil.ToIP("1.1.1.1:53"))
-	fmt.Println(netutil.ToIP("1.1.1.1"))
-	// Output:
-	// 1.1.1.1
-	// 1.1.1.1
-}

@@ -37,13 +37,13 @@ const (
 )
 
 var (
-	// ErrProtoContains is returned when socks.proto is not a supported protocol.
-	ErrProtoContains = errors.New("socks proto must be one of socks5/ss/relay/http")
+	// ErrUnsupportedProto is returned when socks.proto is not a supported protocol.
+	ErrUnsupportedProto = errors.New("socks proto must be one of socks5/ss/relay/http")
 	// ErrNotExists is returned when the config file does not exist.
 	ErrNotExists = fmt.Errorf("config not found: %w", os.ErrNotExist)
 )
 
-func protoContains(proto string) bool {
+func supportedProto(proto string) bool {
 	return slices.Contains([]string{ProtoSocks, ProtoSS, ProtoRelay, ProtoHTTP}, proto)
 }
 
@@ -61,12 +61,13 @@ type Interface struct {
 	Sleep        int      `yaml:"sleep"`
 }
 
-// Socks configures the SOCKS, Shadowsocks, or relay backend.
+// Socks configures the SOCKS, Shadowsocks, relay, or HTTP proxy backend.
 type Socks struct {
 	Proto    string `yaml:"proto"`
 	Username string `yaml:"username"`
 	Password string `yaml:"password"`
 	Host     string `yaml:"host"`
+	IP       string `yaml:"-"`
 	Port     int    `yaml:"port"`
 	Args     string `yaml:"args"`
 }
@@ -75,6 +76,7 @@ type Socks struct {
 type SSH struct {
 	Username string   `yaml:"username"`
 	Host     string   `yaml:"host"`
+	IP       string   `yaml:"-"`
 	Port     int      `yaml:"port"`
 	Args     []string `yaml:"args"`
 }
@@ -168,12 +170,9 @@ func defaultConfig() Config {
 				"172.16.0.0/12",
 				"192.168.0.0/16",
 			},
-			CustomRoutes: []string{
-				"1.3.3.10/32 via 192.168.0.1 dev wlp3s0",
-				"1.3.3.11/32 via 192.168.0.1 dev wlp3s0",
-			},
-			Metric: 512,
-			Sleep:  0,
+			CustomRoutes: []string{},
+			Metric:       512,
+			Sleep:        0,
 		},
 		Proxy: Proxy{Type: TypeSocks},
 		Socks: Socks{
@@ -301,6 +300,9 @@ func New(filename string) (*Config, error) {
 }
 
 func applyDefaults(cfg *Config) {
+	if cfg.Proxy.Type == "" {
+		cfg.Proxy.Type = TypeSocks
+	}
 	if cfg.Interface.Device == "" {
 		cfg.Interface.Device = "tun0"
 	}
@@ -316,6 +318,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Socks.Proto == "" {
 		cfg.Socks.Proto = ProtoSocks
+	}
+	if cfg.Socks.Port == 0 {
+		cfg.Socks.Port = 1080
 	}
 	if cfg.SSH.Port == 0 {
 		cfg.SSH.Port = 22
@@ -360,12 +365,26 @@ func applyDefaults(cfg *Config) {
 }
 
 func (cfg *Config) check() error {
+	if cfg.Interface.Metric < 0 {
+		return fmt.Errorf("interface.metric: invalid %d", cfg.Interface.Metric)
+	}
+	if cfg.Interface.Sleep < 0 {
+		return fmt.Errorf("interface.sleep: invalid %d", cfg.Interface.Sleep)
+	}
+
 	switch cfg.Proxy.Type {
 	case TypeSocks:
-		if !protoContains(cfg.Socks.Proto) {
-			return fmt.Errorf("%w: got %q", ErrProtoContains, cfg.Socks.Proto)
+		if !supportedProto(cfg.Socks.Proto) {
+			return fmt.Errorf("%w: got %q", ErrUnsupportedProto, cfg.Socks.Proto)
 		}
-	case TypeSSH, TypeChisel, TypeDNSTT:
+		if cfg.Socks.Port <= 0 || cfg.Socks.Port > 65535 {
+			return fmt.Errorf("socks.port: invalid %d", cfg.Socks.Port)
+		}
+	case TypeSSH:
+		if cfg.SSH.Port <= 0 || cfg.SSH.Port > 65535 {
+			return fmt.Errorf("ssh.port: invalid %d", cfg.SSH.Port)
+		}
+	case TypeChisel, TypeDNSTT:
 	default:
 		return fmt.Errorf("unsupported proxy type %q", cfg.Proxy.Type)
 	}
@@ -448,14 +467,17 @@ func (cfg *Config) prepareResolvers() error {
 
 func (cfg *Config) lookup() error {
 	switch cfg.Proxy.Type {
-	case TypeChisel:
-		ip, err := netutil.ResolveHost(cfg.Chisel.Server)
-		if err != nil {
-			return fmt.Errorf("resolve chisel server %q: %w", cfg.Chisel.Server, err)
+	case TypeSocks:
+		if err := cfg.resolveBypassHost(cfg.Socks.Host, &cfg.Socks.IP, "socks host"); err != nil {
+			return err
 		}
-		cfg.Chisel.IP = ip
-		if domain := netutil.GetDomain(cfg.Chisel.Server); domain != "" {
-			cfg.DNS.Records[domain] = ip
+	case TypeSSH:
+		if err := cfg.resolveBypassHost(cfg.SSH.Host, &cfg.SSH.IP, "ssh host"); err != nil {
+			return err
+		}
+	case TypeChisel:
+		if err := cfg.resolveBypassHost(cfg.Chisel.Server, &cfg.Chisel.IP, "chisel server"); err != nil {
+			return err
 		}
 	case TypeDNSTT:
 		ip, err := resolverIP(cfg.DNSTT.Resolver)
@@ -467,9 +489,30 @@ func (cfg *Config) lookup() error {
 	return nil
 }
 
+func (cfg *Config) resolveBypassHost(host string, dst *string, label string) error {
+	if host == "" {
+		return nil
+	}
+	ip, err := netutil.ResolveHost(host)
+	if err != nil {
+		return fmt.Errorf("resolve %s %q: %w", label, host, err)
+	}
+	*dst = ip
+	if domain := netutil.GetDomain(host); domain != "" && net.ParseIP(domain) == nil {
+		if _, exists := cfg.DNS.Records[domain]; !exists {
+			cfg.DNS.Records[domain] = ip
+		}
+	}
+	return nil
+}
+
 func resolverIP(resolver string) (string, error) {
 	if !strings.Contains(resolver, "://") {
-		return netutil.ResolveIP(netutil.ToIP(resolver))
+		host := netutil.GetDomain(resolver)
+		if host == "" {
+			return "", errors.New("resolver host is empty")
+		}
+		return netutil.ResolveIP(host)
 	}
 
 	u, err := url.Parse(resolver)

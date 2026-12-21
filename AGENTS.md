@@ -17,7 +17,7 @@ systemd-resolved integration.
   route cleanup.
 - `internal/tun/` — tun2socks backends (socks, ssh, chisel, dnstt) and DNSTT
   transports (UDP, DoT, DoH).
-- `pkg/net/` — network helpers (`GetDomain`, `ResolveHost`, `ToIP`, `RandomPort`).
+- `pkg/net/` — network helpers (`GetDomain`, `ResolveHost`, `ResolveIP`, `RandomPort`).
 - `pkg/fs/` — file helpers (`CopyFile`).
 - `pkg/shell/` — external command runner with combined output in errors.
 - `e2e/` — Docker end-to-end tests for all backends/protocols (build tag `e2e`;
@@ -32,7 +32,8 @@ Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent 
 
 - `task check` — `go vet`, `go fmt`, `go fix`.
 - `task test` — depends on `check`, runs `go test ./...` and `go test -race ./...`.
-- `task build` — static Linux amd64 build into `bin/t2s` with `VERSION_LDFLAGS`.
+- `task build` — static Linux amd64 build into `bin/t2s` with `VERSION_LDFLAGS`,
+  stripped with `strip` and `objcopy --strip-unneeded`.
 - `task e2e` — depends on `build`, runs Docker end-to-end tests (`go test -tags e2e ./e2e`)
   for `socks` (`socks5`, all `ss` ciphers, `relay`, `http`), `ssh`, `chisel`
   (`http`/`ws`/`https`/`wss`, direct and via proxy), `dnstt` (`udp`/`dot`/`doh`),

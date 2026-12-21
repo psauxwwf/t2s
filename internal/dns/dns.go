@@ -49,6 +49,7 @@ type DNS struct {
 	listen    string
 	resolvers []upstreamResolver
 	enable    bool
+	started   bool
 	servers   []*dns.Server
 	mux       *dns.ServeMux
 	records   map[string]string
@@ -377,6 +378,7 @@ func (d *DNS) Run(ctx context.Context) <-chan error {
 	if !d.enable {
 		return errch
 	}
+	d.started = true
 
 	if err := d.manager.Set(); err != nil {
 		d.logger.Warn("set dns error", "error", err)
@@ -591,7 +593,7 @@ func (w *captureWriter) Hijack()             {}
 // It is safe to call multiple times.
 func (d *DNS) Stop() error {
 	d.stopOnce.Do(func() {
-		if !d.enable {
+		if !d.enable || !d.started {
 			return
 		}
 		var errs []error
@@ -632,8 +634,5 @@ func isServerNotStarted(err error) bool {
 // Repair restores /etc/resolv.conf to the systemd-resolved stub and reverts
 // per-interface DNS settings.
 func (d *DNS) Repair() error {
-	if err := d.manager.Repair(); err != nil {
-		return fmt.Errorf("repair dns: %w", err)
-	}
-	return nil
+	return d.manager.Repair()
 }

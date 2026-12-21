@@ -30,25 +30,6 @@ func TestGetDomain(t *testing.T) {
 	}
 }
 
-func TestToIP(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"1.1.1.1:53", "1.1.1.1"},
-		{"1.1.1.1", "1.1.1.1"},
-		{"[2001:db8::1]:53", "2001:db8::1"},
-		{"2001:db8::1", "2001:db8::1"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := ToIP(tt.input); got != tt.want {
-				t.Fatalf("ToIP(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
 func TestResolveIPLiteral(t *testing.T) {
 	got, err := ResolveIP("192.0.2.1")
 	if err != nil {

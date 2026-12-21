@@ -113,6 +113,33 @@ func TestSaveCreatesConfig(t *testing.T) {
 	}
 }
 
+func TestMissingConfigExitCode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.yaml")
+	_, _, err := executeCLI(t, "run", "--config", path)
+	if err == nil {
+		t.Fatal("run with missing config error = nil, want error")
+	}
+	var exitErr *exitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("error = %T %v, want *exitError", err, err)
+	}
+	if exitErr.code != configCode {
+		t.Fatalf("exit code = %d, want %d", exitErr.code, configCode)
+	}
+}
+
+func TestWithExitCodePreservesExistingCode(t *testing.T) {
+	err := newExitError(configCode, errors.New("bad config"))
+	if got := withExitCode(fatalCode, err); got != err {
+		t.Fatalf("withExitCode() = %v, want original error", got)
+	}
+	got := withExitCode(installCode, errors.New("boom"))
+	var exitErr *exitError
+	if !errors.As(got, &exitErr) || exitErr.code != installCode {
+		t.Fatalf("withExitCode() = %v, want exit code %d", got, installCode)
+	}
+}
+
 func TestRunTunnelCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

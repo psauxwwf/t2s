@@ -22,7 +22,7 @@ nameserver %s
 `
 )
 
-var reInterfaces = regexp.MustCompile(`\((\w+)\)`)
+var reInterfaces = regexp.MustCompile(`\(([^)]+)\)`)
 
 type manager struct {
 	listen     string
@@ -187,6 +187,10 @@ func (m *manager) getInterfaces() []string {
 		m.logger.Warn("get interfaces", "error", err)
 		return nil
 	}
+	return parseInterfaces(out)
+}
+
+func parseInterfaces(out string) []string {
 	var interfaces []string
 	for _, match := range reInterfaces.FindAllStringSubmatch(out, -1) {
 		interfaces = append(interfaces, match[1])

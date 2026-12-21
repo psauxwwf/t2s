@@ -138,6 +138,44 @@ func TestNewRequiresResolversWhenEnabled(t *testing.T) {
 	}
 }
 
+func TestStopBeforeRunDoesNotRevertResolver(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "calls")
+	for _, name := range []string{"resolvectl", "systemctl"} {
+		script := "#!/bin/sh\necho " + name + " \"$*\" >> \"$CALL_LOG\"\n"
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", name, err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	t.Setenv("CALL_LOG", logPath)
+
+	svc, err := New(config.DNS{
+		Enable:     true,
+		Listen:     "127.0.0.1",
+		Resolvectl: true,
+		Resolvers:  []config.Resolver{{IP: "1.1.1.1", Proto: "udp", Port: 53, Rule: ".*"}},
+	}, testLogger())
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if err := svc.Stop(); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if data, err := os.ReadFile(logPath); err == nil && len(data) > 0 {
+		t.Fatalf("Stop() before Run invoked resolver commands: %s", data)
+	}
+}
+
+func TestParseInterfaces(t *testing.T) {
+	out := "Link 2 (eth0): 1.1.1.1\nLink 3 (br-123.4): 1.1.1.1\nLink 4 (wlan0):\n"
+	got := parseInterfaces(out)
+	want := []string{"eth0", "br-123.4", "wlan0"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("parseInterfaces() = %q, want %q", got, want)
+	}
+}
+
 func TestResolveCustomRecord(t *testing.T) {
 	svc, err := New(config.DNS{
 		Listen:  "127.0.0.1",

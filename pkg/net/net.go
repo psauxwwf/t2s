@@ -75,13 +75,3 @@ func GetDomain(link string) string {
 	}
 	return link
 }
-
-// ToIP strips a port from address when present and returns the host part. It
-// returns address unchanged when it cannot be split.
-func ToIP(address string) string {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return address
-	}
-	return host
-}

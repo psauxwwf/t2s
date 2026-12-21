@@ -1,3 +1,4 @@
+// Command t2s routes system traffic through a proxy tunnel.
 package main
 
 import (
@@ -34,7 +35,6 @@ const (
 	unit        = `[Unit]
 Description=t2s tunnel service
 Wants=network-online.target systemd-resolved.service
-# Before=netbird.service
 After=systemd-resolved.service network-online.target
 
 [Service]
@@ -83,6 +83,16 @@ func newExitError(code int, err error) error {
 		return nil
 	}
 	return &exitError{code: code, err: err}
+}
+
+func withExitCode(code int, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*exitError](err); ok {
+		return err
+	}
+	return newExitError(code, err)
 }
 
 func main() {
@@ -144,10 +154,7 @@ func rootCmd() *cobra.Command {
 	opts := &options{}
 
 	runE := func(cmd *cobra.Command, _ []string) error {
-		if err := runTunnel(cmd.Context(), opts, 0, false, cmd.ErrOrStderr()); err != nil {
-			return newExitError(fatalCode, err)
-		}
-		return nil
+		return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, 0, false, cmd.ErrOrStderr()))
 	}
 
 	root := &cobra.Command{
@@ -157,7 +164,7 @@ func rootCmd() *cobra.Command {
 default traffic through a selected proxy backend.
 
 Supported backends:
-  - socks (socks5 / shadowsocks / gost relay)
+  - socks (socks5 / shadowsocks / gost relay / http)
   - ssh
   - chisel
   - dnstt
@@ -256,10 +263,7 @@ This is the default action when t2s is called without a subcommand.`,
 			if err != nil {
 				return newExitError(initCode, err)
 			}
-			if err := runTunnel(cmd.Context(), opts, time.Duration(timeoutSec)*time.Second, false, cmd.ErrOrStderr()); err != nil {
-				return newExitError(fatalCode, err)
-			}
-			return nil
+			return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, time.Duration(timeoutSec)*time.Second, false, cmd.ErrOrStderr()))
 		},
 	}
 	var runTimeout int
@@ -275,10 +279,7 @@ when /etc/resolv.conf symlink or interface DNS state is broken.`,
   t2s repair --config /etc/t2s/config.yaml`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if err := runTunnel(cmd.Context(), opts, 0, true, cmd.ErrOrStderr()); err != nil {
-				return newExitError(fatalCode, err)
-			}
-			return nil
+			return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, 0, true, cmd.ErrOrStderr()))
 		},
 	})
 
@@ -348,7 +349,7 @@ Requires superuser privileges.`,
 
 func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair bool, stderr io.Writer) (err error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return newExitError(fatalCode, err)
 	}
 	action := "run"
 	if repair {
@@ -357,7 +358,7 @@ func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair
 
 	logger, closeLog, err := opts.newLogger(stderr)
 	if err != nil {
-		return err
+		return newExitError(initCode, err)
 	}
 	defer func() {
 		if closeErr := closeLog(); closeErr != nil {
@@ -365,23 +366,23 @@ func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair
 		}
 	}()
 
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("%s requires superuser privileges", action)
-	}
-
 	cfg, err := config.New(opts.configPath)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return newExitError(configCode, fmt.Errorf("load config: %w", err))
+	}
+
+	if os.Geteuid() != 0 {
+		return newExitError(initCode, fmt.Errorf("%s requires superuser privileges", action))
 	}
 
 	dnsSvc, err := dns.New(cfg.DNS, logger)
 	if err != nil {
-		return fmt.Errorf("create dns: %w", err)
+		return newExitError(initCode, fmt.Errorf("create dns: %w", err))
 	}
 
 	if repair {
 		if err := dnsSvc.Repair(); err != nil {
-			return fmt.Errorf("repair dns: %w", err)
+			return newExitError(fatalCode, fmt.Errorf("repair dns: %w", err))
 		}
 		logger.Info("dns repair complete")
 		return nil
@@ -391,10 +392,10 @@ func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair
 
 	tunnel, err := t2s.New(cfg, dnsSvc, logger)
 	if err != nil {
-		return fmt.Errorf("init tunnel: %w", err)
+		return newExitError(initCode, fmt.Errorf("init tunnel: %w", err))
 	}
 	if err := tunnel.Run(ctx, timeout); err != nil {
-		return fmt.Errorf("run tunnel: %w", err)
+		return newExitError(fatalCode, fmt.Errorf("run tunnel: %w", err))
 	}
 	return nil
 }

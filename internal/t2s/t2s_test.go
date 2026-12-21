@@ -72,12 +72,41 @@ func TestGetIproInvalidOutput(t *testing.T) {
 	}
 }
 
-func TestGetDefaultGatewayErrors(t *testing.T) {
-	if _, err := getDefaultGateway(strings.Fields("default dev eth0")); err == nil {
-		t.Fatal("want error when gateway address is missing")
+func TestGetIproAllowsOnLinkDefaultRoute(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "default dev eth0"`)
+
+	ipro, err := getIpro(512, testLogger())
+	if err != nil {
+		t.Fatalf("getIpro() error = %v", err)
+	}
+	if ipro.defgate.device != "eth0" || ipro.defgate.address != "" {
+		t.Fatalf("gateway = %+v, want device eth0 without via", ipro.defgate)
+	}
+	if ipro.metric != 512 {
+		t.Errorf("metric = %d, want 512", ipro.metric)
+	}
+}
+
+func TestGetDefaultGatewayAllowsOnLinkRoute(t *testing.T) {
+	g, err := getDefaultGateway(strings.Fields("default dev eth0"))
+	if err != nil {
+		t.Fatalf("getDefaultGateway() error = %v", err)
+	}
+	if g.device != "eth0" || g.address != "" {
+		t.Fatalf("gateway = %+v, want device eth0 without via", g)
+	}
+	if got := strings.Join(g.endpointArgs(), " "); got != "dev eth0" {
+		t.Fatalf("endpointArgs() = %q, want %q", got, "dev eth0")
 	}
 	if _, err := getDefaultGateway(strings.Fields("default via 10.0.0.1")); err == nil {
 		t.Fatal("want error when gateway device is missing")
+	}
+}
+
+func TestGatewayEndpointArgs(t *testing.T) {
+	g := gateway{device: "eth0", address: "192.168.1.1"}
+	if got := strings.Join(g.endpointArgs(), " "); got != "via 192.168.1.1 dev eth0" {
+		t.Fatalf("endpointArgs() = %q", got)
 	}
 }
 
@@ -85,6 +114,13 @@ func TestGetMetricKeepsLargerExistingMetric(t *testing.T) {
 	metric, exists := getMetric(strings.Fields("default via 10.0.0.1 dev eth0 metric 1000"), 512, testLogger())
 	if !exists || metric != 512 {
 		t.Fatalf("getMetric() = (%d, %v), want (512, true)", metric, exists)
+	}
+}
+
+func TestGetMetricNeverReturnsZero(t *testing.T) {
+	metric, exists := getMetric(strings.Fields("default via 10.0.0.1 dev eth0 metric 1"), 512, testLogger())
+	if !exists || metric != 1 {
+		t.Fatalf("getMetric() = (%d, %v), want (1, true)", metric, exists)
 	}
 }
 
