@@ -11,6 +11,21 @@ Supported backends:
 
 Also supports Tor via local SOCKS endpoint (`proxy.type: socks`).
 
+## Build and check
+
+Requires Go 1.27 or newer.
+
+```bash
+task build                  # static Linux amd64 binary in bin/t2s
+task check                  # go vet, go fmt, go fix
+task test                   # check + go test ./... + go test -race ./...
+task release VERSION=v1.2.3 # build and publish a GitHub release
+```
+
+`bin/t2s --version` reports the version and commit injected by `task build`.
+DNSTT server image tasks are also available: `task dnstt:build`, `task dnstt:up`,
+and `task dnstt:push` (require Docker and the local `dnstt/` compose files).
+
 ## Commands
 
 Run app (default action):
@@ -53,10 +68,15 @@ Global flags:
 - `--config <path>` path to config yaml
 - `--level <debug|info|warn|error>` log level
 - `--log-file <path>` if set, JSON logs go to this file; otherwise logs are text to stderr only
+- `--version` print version and commit
+- `--help` show command help
 
 Run-only flag:
 
 - `t2s run --timeout <sec>` stop after timeout (`0` means no timeout)
+
+`t2s run` and `t2s repair` require root privileges. The default action with no
+subcommand is `run`.
 
 ## Config examples
 

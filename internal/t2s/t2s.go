@@ -1,196 +1,264 @@
+// Package t2s coordinates DNS, the tun backend, and system routing.
 package t2s
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"os/signal"
+	"strconv"
 	"strings"
-	"sync"
-	"syscall"
 	"time"
 
 	"t2s/internal/config"
 	"t2s/internal/dns"
 	"t2s/internal/tun"
-
 	"t2s/pkg/shell"
 )
 
-const (
-	ipv4 = "100.64.255.2/32"
-)
+const tunAddress = "100.64.255.2/32"
 
-func lockf(m *sync.Mutex, f func() error) error {
-	m.Lock()
-	defer m.Unlock()
-	return f()
-}
-
-type Gateway struct {
-	device  string
-	address string
-}
-
-type Tun2socksme struct {
-	ipro    *Ipro
-	tun     tun.Tunnable
-	dns     *dns.Dns
+// Tunnel owns the lifecycle of the DNS server, tun backend, and routes.
+type Tunnel struct {
+	ipro    *ipro
+	tun     tun.Backend
+	dns     *dns.DNS
 	exclude []string
 	routes  []string
 	sleep   int
-
-	m sync.Mutex
+	logger  *slog.Logger
 }
 
-func New(
-	_config *config.Config,
-	_dns *dns.Dns,
-) (*Tun2socksme, error) {
-	_ipro, err := getIpro(_config.Interface.Metric)
+// New creates a Tunnel from cfg. It inspects the current default route and
+// constructs the configured backend.
+func New(cfg *config.Config, dnsSvc *dns.DNS, logger *slog.Logger) (*Tunnel, error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	ipro, err := getIpro(cfg.Interface.Metric, logger)
+	if err != nil {
+		return nil, err
+	}
+	backend, err := tun.New(cfg, logger)
 	if err != nil {
 		return nil, err
 	}
 
-	_tun, err := getTun(_config)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Tun2socksme{
-		ipro:    _ipro,
-		tun:     _tun,
-		dns:     _dns,
-		exclude: _config.Interface.ExcludeNets,
-		routes:  _config.Interface.CustomRoutes,
-		sleep:   _config.Interface.Sleep,
+	return &Tunnel{
+		ipro:    ipro,
+		tun:     backend,
+		dns:     dnsSvc,
+		exclude: cfg.Interface.ExcludeNets,
+		routes:  cfg.Interface.CustomRoutes,
+		sleep:   cfg.Interface.Sleep,
+		logger:  logger,
 	}, nil
 }
 
-func (t *Tun2socksme) Run(sigch chan os.Signal, timeout time.Duration) error {
-	signal.Notify(sigch, syscall.SIGINT, syscall.SIGTERM)
-
-	defer func() {
-		if err := t.Shutdown(); err != nil {
-			slog.Warn("shutdown error", "error", err)
-		}
-	}()
-
-	if err := lockf(&t.m, t.Prepare); err != nil {
-		return fmt.Errorf("prepare error: %w", err)
+// Run prepares routes, starts DNS and the backend, waits interface.sleep, then
+// switches the default route to the tunnel. It blocks until ctx is canceled,
+// timeout expires, or a component reports an error. A zero timeout disables
+// the timeout.
+func (t *Tunnel) Run(ctx context.Context, timeout time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
-	errch := t.tun.Run()
-
-	go func() {
-		if err := t.dns.Run(); err != nil {
-			errch <- fmt.Errorf("dns fatal error: %w", err)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer func() {
+		cancel()
+		if err := t.shutdown(); err != nil {
+			t.logger.Warn("shutdown error", "error", err)
 		}
 	}()
 
-	go func() {
-		time.Sleep(time.Second * time.Duration(t.sleep))
-		if err := t.Defgate(); err != nil {
-			errch <- fmt.Errorf("default route to proxy error: %w", err)
-		}
-	}()
-	go func() {
-		<-time.After(timeout)
-		if timeout != 0 {
-			errch <- fmt.Errorf("timeouted")
-		}
-	}()
+	if err := t.prepare(); err != nil {
+		return fmt.Errorf("prepare: %w", err)
+	}
+
+	dnsErr := t.dns.Run(runCtx)
+	tunErr := t.tun.Run(runCtx)
 
 	select {
-	case err := <-errch:
-		return fmt.Errorf("fatal error: %s", err)
-	case sig := <-sigch:
-		slog.Info("received signal", "signal", sig)
+	case err := <-dnsErr:
+		if err != nil {
+			return fmt.Errorf("dns: %w", err)
+		}
+	case err := <-tunErr:
+		if err != nil {
+			return fmt.Errorf("tun: %w", err)
+		}
+	default:
+	}
+
+	var timeoutCh <-chan time.Time
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	if t.sleep > 0 {
+		timer := time.NewTimer(time.Duration(t.sleep) * time.Second)
+		select {
+		case err := <-tunErr:
+			if err != nil {
+				timer.Stop()
+				return fmt.Errorf("tun: %w", err)
+			}
+			timer.Stop()
+			return nil
+		case err := <-dnsErr:
+			if err != nil {
+				timer.Stop()
+				return fmt.Errorf("dns: %w", err)
+			}
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		case <-timeoutCh:
+			timer.Stop()
+			return fmt.Errorf("timeout after %s", timeout)
+		case <-runCtx.Done():
+			timer.Stop()
+			t.logger.Info("shutting down", "reason", runCtx.Err())
+			return nil
+		}
+	}
+
+	if err := t.setDefaultRoute(); err != nil {
+		return fmt.Errorf("default route: %w", err)
+	}
+
+	select {
+	case err := <-tunErr:
+		if err != nil {
+			return fmt.Errorf("tun: %w", err)
+		}
+		return nil
+	case err := <-dnsErr:
+		if err != nil {
+			return fmt.Errorf("dns: %w", err)
+		}
+		return nil
+	case <-timeoutCh:
+		return fmt.Errorf("timeout after %s", timeout)
+	case <-runCtx.Done():
+		t.logger.Info("shutting down", "reason", runCtx.Err())
 		return nil
 	}
 }
 
-func (t *Tun2socksme) Prepare() error {
-	if err := t.disableRP(); err != nil {
-		slog.Warn("rp error", "error", err)
+func (t *Tunnel) prepare() error {
+	if err := t.disableReversePathFilter(); err != nil {
+		t.logger.Warn("rp filter", "error", err)
 	}
 	if err := t.addRoutes(); err != nil {
-		return fmt.Errorf("route error: %w", err)
+		return fmt.Errorf("add routes: %w", err)
 	}
 	return nil
 }
 
-func (t *Tun2socksme) Shutdown() (err error) {
-	var funcs = []func() error{
-		t.dns.Stop,
-		t.tun.Stop,
-		t.deleteRoutes,
+func (t *Tunnel) shutdown() error {
+	var errs []error
+	if err := t.dns.Stop(); err != nil {
+		errs = append(errs, fmt.Errorf("stop dns: %w", err))
 	}
-	for _, f := range funcs {
-		if _err := lockf(&t.m, f); _err != nil {
-			if err != nil {
-				err = fmt.Errorf("%w: %w", err, _err)
-				continue
-			}
-			err = _err
-		}
+	if err := t.tun.Stop(); err != nil {
+		errs = append(errs, fmt.Errorf("stop tun: %w", err))
 	}
-	return
+	if err := t.deleteRoutes(); err != nil {
+		errs = append(errs, fmt.Errorf("delete routes: %w", err))
+	}
+	if err := t.restoreDefaultRoute(); err != nil {
+		errs = append(errs, fmt.Errorf("restore default route: %w", err))
+	}
+	return errors.Join(errs...)
 }
 
-func (t *Tun2socksme) Defgate() error {
-	if _, err := shell.New("ip", "link", "set", t.tun.Device(), "up").Run(); err != nil {
-		return fmt.Errorf("failed to up %s device: %w", t.tun.Device(), err)
+func (t *Tunnel) setDefaultRoute() error {
+	device := t.tun.Device()
+	if _, err := shell.New("ip", "link", "set", device, "up").Run(); err != nil {
+		return fmt.Errorf("bring up %s: %w", device, err)
 	}
-	if _, err := shell.New("ip", "addr", "add", ipv4, "dev", t.tun.Device()).Run(); err != nil {
-		return fmt.Errorf("failed to set %s on %s device: %w", ipv4, t.tun.Device(), err)
+	if _, err := shell.New("ip", "addr", "add", tunAddress, "dev", device).Run(); err != nil {
+		return fmt.Errorf("set %s on %s: %w", tunAddress, device, err)
 	}
+
 	if !t.ipro.metricExists {
-		var args = append([]string{"route", "replace"},
-			t.ipro.s...)
-		args = append(args, "metric", fmt.Sprint(t.ipro.metric*2))
-
+		args := append([]string{"route", "replace"}, t.ipro.route...)
+		args = append(args, "metric", strconv.Itoa(t.ipro.metric*2))
 		if _, err := shell.New("ip", args...).Run(); err != nil {
-			return fmt.Errorf("failed to replace def route without metric to route with metric: %w", err)
+			return fmt.Errorf("add metric to default route: %w", err)
 		}
-		if _, err := shell.New("ip", append([]string{"ro", "del"}, t.ipro.s...)...).Run(); err != nil {
-			return fmt.Errorf("failed to delete previous route without metric: %w", err)
+		t.ipro.raised = true
+		if _, err := shell.New("ip", append([]string{"ro", "del"}, t.ipro.route...)...).Run(); err != nil {
+			return fmt.Errorf("delete default route without metric: %w", err)
 		}
 	}
-	if _, err := shell.New("ip", "route", "add", "default", "dev", t.tun.Device(), "proto", "static", "metric", fmt.Sprint(t.ipro.metric)).Run(); err != nil {
-		return fmt.Errorf("failed to set default route via %s: %w", t.tun.Device(), err)
+
+	if _, err := shell.New(
+		"ip", "route", "add", "default", "dev", device,
+		"proto", "static", "metric", strconv.Itoa(t.ipro.metric),
+	).Run(); err != nil {
+		return fmt.Errorf("set default route via %s: %w", device, err)
 	}
 	return nil
 }
-func (t *Tun2socksme) customRoutesDel() error { return t.customRouteFunc("del") }
-func (t *Tun2socksme) customRoutesAdd() error { return t.customRouteFunc("add") }
-func (t *Tun2socksme) customRouteFunc(action string) error {
+
+func (t *Tunnel) restoreDefaultRoute() error {
+	var errs []error
+	device := t.tun.Device()
+	if _, err := shell.New(
+		"ip", "ro", "del", "default", "dev", device,
+		"proto", "static", "metric", strconv.Itoa(t.ipro.metric),
+	).Run(); err != nil && !isRouteMissing(err) {
+		errs = append(errs, fmt.Errorf("delete tunnel default route: %w", err))
+	}
+	if t.ipro.raised {
+		deleteArgs := append([]string{"ro", "del"}, t.ipro.route...)
+		deleteArgs = append(deleteArgs, "metric", strconv.Itoa(t.ipro.metric*2))
+		if _, err := shell.New("ip", deleteArgs...).Run(); err != nil && !isRouteMissing(err) {
+			errs = append(errs, fmt.Errorf("delete adjusted default route: %w", err))
+		}
+		restoreArgs := append([]string{"ro", "replace"}, t.ipro.route...)
+		if _, err := shell.New("ip", restoreArgs...).Run(); err != nil {
+			errs = append(errs, fmt.Errorf("restore default route: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (t *Tunnel) customRoutesDel() error { return t.customRouteFunc("del") }
+func (t *Tunnel) customRoutesAdd() error { return t.customRouteFunc("add") }
+
+func (t *Tunnel) customRouteFunc(action string) error {
 	for _, route := range t.routes {
-		if _, err := shell.New(
-			"ip",
-			append(
-				[]string{"ro", action},
-				strings.Fields(strings.TrimSpace(route))...,
-			)...,
-		).Run(); err != nil {
+		args := append([]string{"ro", action}, strings.Fields(strings.TrimSpace(route))...)
+		if _, err := shell.New("ip", args...).Run(); err != nil {
 			if action == "del" && isRouteMissing(err) {
 				continue
 			}
-			return fmt.Errorf("failed to %s override route %s: %w", action, t.routes, err)
+			return fmt.Errorf("failed to %s custom route %q: %w", action, route, err)
 		}
 	}
 	return nil
 }
 
-func (t *Tun2socksme) addRoutes() error {
-	for _, net := range t.exclude {
-		if _, err := shell.New("ip", "ro", "add", net, "via", t.ipro.defgate.address, "dev", t.ipro.defgate.device).Run(); err != nil {
-			return fmt.Errorf("failed to set route %s via %s", net, t.ipro.defgate.device)
+func (t *Tunnel) addRoutes() error {
+	var errs []error
+	for _, cidr := range t.exclude {
+		if _, err := shell.New("ip", "ro", "add", cidr, "via", t.ipro.defgate.address, "dev", t.ipro.defgate.device).Run(); err != nil {
+			errs = append(errs, fmt.Errorf("add route %s via %s: %w", cidr, t.ipro.defgate.device, err))
 		}
+	}
+	if len(errs) != 0 {
+		return errors.Join(errs...)
 	}
 	if len(t.routes) != 0 {
 		if err := t.customRoutesAdd(); err != nil {
-			return fmt.Errorf("failed to set custom routes: %w", err)
+			return fmt.Errorf("add custom routes: %w", err)
 		}
 		return nil
 	}
@@ -198,63 +266,46 @@ func (t *Tun2socksme) addRoutes() error {
 		return nil
 	}
 	if _, err := shell.New("ip", "ro", "add", t.tun.Host(), "via", t.ipro.defgate.address, "dev", t.ipro.defgate.device).Run(); err != nil {
-		return fmt.Errorf("failed to set route %s via %s", t.tun.Host(), t.ipro.defgate.device)
+		return fmt.Errorf("add route %s via %s: %w", t.tun.Host(), t.ipro.defgate.device, err)
 	}
 	return nil
 }
 
-func (t *Tun2socksme) deleteRoutes() error {
-	var err error
-	for _, net := range t.exclude {
-		if _, _err := shell.New("ip", "ro", "del", net).Run(); _err != nil {
-			if isRouteMissing(_err) {
+func (t *Tunnel) deleteRoutes() error {
+	var errs []error
+	for _, cidr := range t.exclude {
+		if _, err := shell.New("ip", "ro", "del", cidr).Run(); err != nil {
+			if isRouteMissing(err) {
 				continue
 			}
-			err = fmt.Errorf("failed to delete route %s: %w", net, _err)
+			errs = append(errs, fmt.Errorf("delete route %s: %w", cidr, err))
 		}
 	}
 	if len(t.routes) != 0 {
 		if err := t.customRoutesDel(); err != nil {
-			return fmt.Errorf("failed to delete custom routes: %w", err)
+			errs = append(errs, fmt.Errorf("delete custom routes: %w", err))
 		}
-		return nil
+		return errors.Join(errs...)
 	}
-	if t.tun.Host() == "" {
-		return nil
-	}
-	if _, _err := shell.New("ip", "ro", "del", t.tun.Host()).Run(); _err != nil {
-		if isRouteMissing(_err) {
-			return err
+	if t.tun.Host() != "" {
+		if _, err := shell.New("ip", "ro", "del", t.tun.Host()).Run(); err != nil && !isRouteMissing(err) {
+			errs = append(errs, fmt.Errorf("delete route %s: %w", t.tun.Host(), err))
 		}
-		err = fmt.Errorf("failed to delete route %s: %w", t.tun.Host(), _err)
 	}
-	return err
+	return errors.Join(errs...)
 }
 
 func isRouteMissing(err error) bool {
 	return strings.Contains(err.Error(), "No such process")
 }
 
-func (t *Tun2socksme) disableRP() error {
+func (t *Tunnel) disableReversePathFilter() error {
 	if _, err := shell.New("sysctl", "net.ipv4.conf.all.rp_filter=0").Run(); err != nil {
-		return fmt.Errorf("failed disable rp: %w", err)
+		return fmt.Errorf("disable rp_filter for all: %w", err)
 	}
-	if _, err := shell.New("sysctl", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=0", t.ipro.defgate.device)).Run(); err != nil {
-		return fmt.Errorf("failed disable rp: %w", err)
+	device := t.ipro.defgate.device
+	if _, err := shell.New("sysctl", fmt.Sprintf("net.ipv4.conf.%s.rp_filter=0", device)).Run(); err != nil {
+		return fmt.Errorf("disable rp_filter for %s: %w", device, err)
 	}
 	return nil
-}
-
-func getTun(_config *config.Config) (tun.Tunnable, error) {
-	var m = map[string]func(*config.Config) (tun.Tunnable, error){
-		config.TypeSocks:  tun.Socks,
-		config.TypeSsh:    tun.Ssh,
-		config.TypeChisel: tun.Chisel,
-		config.TypeDnstt:  tun.Dnstt,
-	}
-
-	if f, ok := m[_config.Proxy.Type]; ok {
-		return f(_config)
-	}
-	return nil, fmt.Errorf("failed to parse proxy type: %v", _config.Proxy.Type)
 }

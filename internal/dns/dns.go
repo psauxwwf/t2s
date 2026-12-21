@@ -1,3 +1,4 @@
+// Package dns implements the local DNS proxy and resolver state management.
 package dns
 
 import (
@@ -7,84 +8,94 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"t2s/internal/config"
-
 	"github.com/miekg/dns"
+
+	"t2s/internal/config"
 )
 
+// ErrResolveFailed is returned when no custom record or upstream resolver
+// produced a response.
 var ErrResolveFailed = errors.New("failed to resolve")
 
-const dnsShutdownTimeout = 3 * time.Second
+const (
+	dnsShutdownTimeout = 3 * time.Second
+	resolverTimeout    = 5 * time.Second
+	defaultDNSPort     = "53"
+)
 
-func lockf(m *sync.Mutex, f func() error) error {
-	m.Lock()
-	defer m.Unlock()
-	return f()
-}
-
-type Dns struct {
+// DNS serves local DNS queries using static records and rule-based upstream
+// resolvers, and manages the system resolver configuration.
+type DNS struct {
 	listen    string
 	resolvers []config.Resolver
 	enable    bool
 	servers   []*dns.Server
+	mux       *dns.ServeMux
 	records   map[string]string
 	manager   *manager
+	logger    *slog.Logger
 
-	m sync.Mutex
+	stopOnce sync.Once
+	stopErr  error
 }
 
 func withoutDot(s string) string {
 	return strings.TrimSuffix(strings.ToLower(s), ".")
 }
 
-func (d *Dns) resolveCustom(w dns.ResponseWriter, r *dns.Msg) error {
+func (d *DNS) resolveCustom(w dns.ResponseWriter, r *dns.Msg) error {
+	message := new(dns.Msg)
+	message.SetReply(r)
+	message.Authoritative = true
+
 	for _, q := range r.Question {
-		domain := withoutDot(q.Name)
-		if ip, found := d.records[domain]; found && q.Qtype == dns.TypeA {
-			message := new(dns.Msg)
-			message.SetReply(r)
-			message.Authoritative = true
-			message.Answer = append(message.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.ParseIP(ip),
-			})
-			return w.WriteMsg(message)
+		if q.Qtype != dns.TypeA {
+			continue
 		}
+		ip, found := d.records[withoutDot(q.Name)]
+		if !found {
+			continue
+		}
+		message.Answer = append(message.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+			A:   net.ParseIP(ip),
+		})
 	}
-	return ErrResolveFailed
+	if len(message.Answer) == 0 {
+		return ErrResolveFailed
+	}
+	return w.WriteMsg(message)
 }
 
 func matchRule(re *regexp.Regexp, r *dns.Msg) error {
 	for _, q := range r.Question {
 		if !re.MatchString(withoutDot(q.Name)) {
-			return fmt.Errorf("not mathced for rule")
+			return fmt.Errorf("question %q does not match rule", q.Name)
 		}
 	}
 	return nil
 }
 
-func (d *Dns) resolveExchange(w dns.ResponseWriter, r *dns.Msg) error {
-	client := &dns.Client{}
+func (d *DNS) resolveExchange(w dns.ResponseWriter, r *dns.Msg) error {
+	client := &dns.Client{Timeout: resolverTimeout}
 	for _, resolver := range d.resolvers {
-
 		if err := matchRule(resolver.Re, r); err != nil {
 			continue
-			// return err
 		}
 
 		client.Net = resolver.Proto
-		resp, _, err := client.Exchange(r, fmt.Sprintf("%s:%d", resolver.IP, resolver.Port))
+		addr := net.JoinHostPort(resolver.IP, strconv.Itoa(resolver.Port))
+		resp, _, err := client.Exchange(r, addr)
 		if err != nil {
+			d.logger.Debug("resolver exchange failed", "resolver", addr, "error", err)
 			continue
 		}
 		if resp == nil {
-			continue
-		}
-		if len(resp.Answer) == 0 {
 			continue
 		}
 		return w.WriteMsg(resp)
@@ -92,7 +103,7 @@ func (d *Dns) resolveExchange(w dns.ResponseWriter, r *dns.Msg) error {
 	return ErrResolveFailed
 }
 
-func (d *Dns) resolv(w dns.ResponseWriter, r *dns.Msg) {
+func (d *DNS) resolve(w dns.ResponseWriter, r *dns.Msg) {
 	if err := d.resolveCustom(w, r); err == nil {
 		return
 	}
@@ -102,99 +113,142 @@ func (d *Dns) resolv(w dns.ResponseWriter, r *dns.Msg) {
 	dns.HandleFailed(w, r)
 }
 
-func New(
-	_listen string,
-	_search []string,
-	_resolvers []config.Resolver,
-	_enable bool,
-	render, resolvectl bool,
-	_records map[string]string,
-) (*Dns, error) {
-	_manager, err := Manager(
-		_listen,
-		_search,
-		render,
-		resolvectl,
-	)
+// New creates a DNS server from cfg. When cfg.Enable is true, cfg.Resolvers
+// must contain at least one resolver.
+func New(cfg config.DNS, logger *slog.Logger) (*DNS, error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Enable && len(cfg.Resolvers) == 0 {
+		return nil, errors.New("dns enabled but no resolvers configured")
+	}
+
+	records := cfg.Records
+	if records == nil {
+		records = map[string]string{}
+	}
+	resolvers := make([]config.Resolver, len(cfg.Resolvers))
+	copy(resolvers, cfg.Resolvers)
+	for i := range resolvers {
+		if resolvers[i].Re != nil {
+			continue
+		}
+		re, err := regexp.Compile(resolvers[i].Rule)
+		if err != nil {
+			return nil, fmt.Errorf("compile dns rule %q: %w", resolvers[i].Rule, err)
+		}
+		resolvers[i].Re = re
+	}
+
+	d := &DNS{
+		listen:    cfg.Listen,
+		resolvers: resolvers,
+		enable:    cfg.Enable,
+		records:   records,
+		manager:   newManager(cfg.Listen, cfg.Search, cfg.Render, cfg.Resolvectl, logger),
+		logger:    logger,
+	}
+	d.mux = dns.NewServeMux()
+	d.mux.HandleFunc(".", d.resolve)
+	return d, nil
+}
+
+// Run starts the configured DNS listeners and returns a channel that receives
+// a single error when a listener fails. It returns immediately when DNS is
+// disabled. Call Stop to shut the servers down and restore resolver state.
+func (d *DNS) Run(ctx context.Context) <-chan error {
+	errch := make(chan error, 2)
+	if !d.enable {
+		return errch
+	}
+
+	if err := d.manager.Set(); err != nil {
+		d.logger.Warn("set dns error", "error", err)
+	}
+
+	addr := net.JoinHostPort(d.listen, defaultDNSPort)
+	packetConn, err := net.ListenPacket("udp", addr)
 	if err != nil {
-		return nil, err
+		errch <- fmt.Errorf("listen dns udp %s: %w", addr, err)
+		return errch
 	}
-	var (
-		_dns = &Dns{
-			listen:    _listen,
-			resolvers: _resolvers,
-			enable:    _enable,
-			records:   _records,
-			manager:   _manager,
-		}
-		mux = dns.NewServeMux()
-	)
-	if len(_dns.resolvers) == 0 {
-		return nil, fmt.Errorf("not set any resolvs")
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		packetConn.Close()
+		errch <- fmt.Errorf("listen dns tcp %s: %w", addr, err)
+		return errch
 	}
 
-	mux.HandleFunc(".", _dns.resolv)
-
-	addr := fmt.Sprintf("%s:53", _dns.listen)
-	_dns.servers = []*dns.Server{
-		{Addr: addr, Net: "udp", Handler: mux},
-		{Addr: addr, Net: "tcp", Handler: mux},
+	d.servers = []*dns.Server{
+		{PacketConn: packetConn, Net: "udp", Handler: d.mux},
+		{Listener: listener, Net: "tcp", Handler: d.mux},
 	}
-	return _dns, nil
-}
 
-func (d *Dns) Run() error {
-	if d.enable {
-		if err := lockf(&d.m, d.manager.Set); err != nil {
-			slog.Warn("set dns error", "error", err)
-		}
-
-		errch := make(chan error, len(d.servers))
-		for _, server := range d.servers {
-			go func() {
-				if err := server.ListenAndServe(); err != nil {
-					errch <- fmt.Errorf("failed to start dns %s server: %w", server.Net, err)
-					return
+	started := make(chan struct{}, len(d.servers))
+	for _, server := range d.servers {
+		server.NotifyStartedFunc = func() { started <- struct{}{} }
+		go func() {
+			if err := server.ActivateAndServe(); err != nil {
+				select {
+				case errch <- fmt.Errorf("dns %s server: %w", server.Net, err):
+				default:
 				}
-				errch <- nil
-			}()
-		}
-
-		for range d.servers {
-			if err := <-errch; err != nil {
-				return err
 			}
+		}()
+	}
+	for range d.servers {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			_ = d.Stop()
+			return errch
+		case err := <-errch:
+			_ = d.Stop()
+			errch <- err
+			return errch
 		}
 	}
-	return nil
+
+	go func() {
+		<-ctx.Done()
+		_ = d.Stop()
+	}()
+	return errch
 }
 
-func (d *Dns) Stop() error {
-	if d.enable {
-		var err error
+// Stop shuts down DNS listeners and restores the resolver state saved by Run.
+// It is safe to call multiple times.
+func (d *DNS) Stop() error {
+	d.stopOnce.Do(func() {
+		if !d.enable {
+			return
+		}
+		var errs []error
 		for _, server := range d.servers {
 			ctx, cancel := context.WithTimeout(context.Background(), dnsShutdownTimeout)
-			_err := server.ShutdownContext(ctx)
+			err := server.ShutdownContext(ctx)
 			cancel()
-			if _err != nil && !isServerNotStarted(_err) {
-				err = errors.Join(err, fmt.Errorf("failed to stop dns %s server: %w", server.Net, _err))
+			if err != nil && !isServerNotStarted(err) {
+				errs = append(errs, fmt.Errorf("stop dns %s server: %w", server.Net, err))
 			}
 		}
-		if _err := lockf(&d.m, d.manager.Revert); _err != nil {
-			slog.Warn("revert dns error", "error", _err)
+		if err := d.manager.Revert(); err != nil {
+			d.logger.Warn("revert dns error", "error", err)
 		}
-		return err
-	}
-	return nil
+		d.stopErr = errors.Join(errs...)
+	})
+	return d.stopErr
 }
 
 func isServerNotStarted(err error) bool {
 	return strings.Contains(err.Error(), "server not started")
 }
 
-func (d *Dns) Repair() error {
-	if err := lockf(&d.m, d.manager.Repair); err != nil {
-		return fmt.Errorf("failed to repair dns: %w", err)
+// Repair restores /etc/resolv.conf to the systemd-resolved stub and reverts
+// per-interface DNS settings.
+func (d *DNS) Repair() error {
+	if err := d.manager.Repair(); err != nil {
+		return fmt.Errorf("repair dns: %w", err)
 	}
 	return nil
 }

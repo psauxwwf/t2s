@@ -1,0 +1,165 @@
+package t2s
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"t2s/internal/config"
+	"t2s/internal/dns"
+)
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func writeFakeCommand(t *testing.T, name, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
+	t.Setenv("PATH", dir)
+	return dir
+}
+
+func TestGetIproParsesDefaultRoute(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "default via 192.168.1.1 dev eth0 metric 100"`)
+
+	ipro, err := getIpro(512, testLogger())
+	if err != nil {
+		t.Fatalf("getIpro() error = %v", err)
+	}
+	if ipro.defgate.address != "192.168.1.1" {
+		t.Errorf("gateway address = %q, want 192.168.1.1", ipro.defgate.address)
+	}
+	if ipro.defgate.device != "eth0" {
+		t.Errorf("gateway device = %q, want eth0", ipro.defgate.device)
+	}
+	if !ipro.metricExists {
+		t.Error("metricExists = false, want true")
+	}
+	if ipro.metric != 50 {
+		t.Errorf("metric = %d, want adjusted 50", ipro.metric)
+	}
+}
+
+func TestGetIproWithoutMetric(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "default via 10.0.0.1 dev wlan0"`)
+
+	ipro, err := getIpro(512, testLogger())
+	if err != nil {
+		t.Fatalf("getIpro() error = %v", err)
+	}
+	if ipro.metricExists {
+		t.Error("metricExists = true, want false")
+	}
+	if ipro.metric != 512 {
+		t.Errorf("metric = %d, want 512", ipro.metric)
+	}
+}
+
+func TestGetIproInvalidOutput(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "default"`)
+
+	if _, err := getIpro(512, testLogger()); err == nil {
+		t.Fatal("getIpro() error = nil, want error for short route line")
+	}
+}
+
+func TestGetDefaultGatewayErrors(t *testing.T) {
+	if _, err := getDefaultGateway(strings.Fields("default dev eth0")); err == nil {
+		t.Fatal("want error when gateway address is missing")
+	}
+	if _, err := getDefaultGateway(strings.Fields("default via 10.0.0.1")); err == nil {
+		t.Fatal("want error when gateway device is missing")
+	}
+}
+
+func TestGetMetricKeepsLargerExistingMetric(t *testing.T) {
+	metric, exists := getMetric(strings.Fields("default via 10.0.0.1 dev eth0 metric 1000"), 512, testLogger())
+	if !exists || metric != 512 {
+		t.Fatalf("getMetric() = (%d, %v), want (512, true)", metric, exists)
+	}
+}
+
+func TestCustomRouteErrorIncludesRoute(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "unexpected failure" >&2; exit 1`)
+	route := "10.0.0.0/8 via 192.168.0.1 dev eth0"
+	tunnel := &Tunnel{routes: []string{route}, logger: testLogger()}
+
+	err := tunnel.customRouteFunc("add")
+	if err == nil {
+		t.Fatal("customRouteFunc() error = nil, want error")
+	}
+	if !strings.Contains(err.Error(), route) {
+		t.Fatalf("error = %q, want route %q", err, route)
+	}
+	if !strings.Contains(err.Error(), "unexpected failure") {
+		t.Fatalf("error = %q, want command output", err)
+	}
+}
+
+func TestCustomRouteDeleteIgnoresMissingRoute(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "$*" >> "$LOG_FILE"
+echo "RTNETLINK answers: No such process" >&2
+exit 2`)
+	logPath := filepath.Join(t.TempDir(), "ip.log")
+	t.Setenv("LOG_FILE", logPath)
+	tunnel := &Tunnel{
+		routes: []string{"10.0.0.0/8 via 192.168.0.1 dev eth0"},
+		logger: testLogger(),
+	}
+
+	if err := tunnel.customRouteFunc("del"); err != nil {
+		t.Fatalf("customRouteFunc(del) error = %v", err)
+	}
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read command log: %v", err)
+	}
+	if !strings.Contains(string(logged), "ro del 10.0.0.0/8 via 192.168.0.1 dev eth0") {
+		t.Fatalf("logged command = %q", logged)
+	}
+}
+
+type fakeBackend struct {
+	device string
+	host   string
+	stopN  int
+}
+
+func (f *fakeBackend) Run(context.Context) <-chan error { return make(chan error) }
+func (f *fakeBackend) Stop() error                      { f.stopN++; return nil }
+func (f *fakeBackend) Device() string                   { return f.device }
+func (f *fakeBackend) Host() string                     { return f.host }
+
+func TestDeleteRoutesJoinsAllErrors(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "boom" >&2; exit 1`)
+	svc, err := dns.New(config.DNS{Listen: "127.0.0.1"}, testLogger())
+	if err != nil {
+		t.Fatalf("dns.New() error = %v", err)
+	}
+	tunnel := &Tunnel{
+		tun:     &fakeBackend{device: "tun0", host: "203.0.113.5"},
+		dns:     svc,
+		exclude: []string{"10.0.0.0/8", "172.16.0.0/12"},
+		logger:  testLogger(),
+	}
+
+	err = tunnel.deleteRoutes()
+	if err == nil {
+		t.Fatal("deleteRoutes() error = nil, want error")
+	}
+	msg := err.Error()
+	for _, want := range []string{"10.0.0.0/8", "172.16.0.0/12", "203.0.113.5"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("deleteRoutes() error = %q, want substring %q", msg, want)
+		}
+	}
+}

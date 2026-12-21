@@ -1,0 +1,289 @@
+package tun
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"www.bamsoftware.com/git/dnstt.git/dns"
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
+
+	"t2s/internal/config"
+)
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestProxyURL(t *testing.T) {
+	tests := []struct {
+		name                    string
+		proto, user, pass, host string
+		args                    string
+		port                    int
+		want                    string
+	}{
+		{"socks", "socks5", "", "", "127.0.0.1", "", 1080, "socks5://127.0.0.1:1080"},
+		{"with auth", "socks5", "u", "p", "1.3.3.7", "nodelay=true", 1080, "socks5://u:p@1.3.3.7:1080/nodelay=true"},
+		{"proto only auth fields", "ss", "u", "", "1.3.3.7", "", 1080, "ss://1.3.3.7:1080"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := proxyURL(tt.proto, tt.user, tt.pass, tt.host, tt.args, tt.port); got != tt.want {
+				t.Fatalf("proxyURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewValidatesProxyType(t *testing.T) {
+	if _, err := New(&config.Config{Proxy: config.Proxy{Type: "unknown"}}, testLogger()); err == nil {
+		t.Fatal("New() error = nil, want unsupported proxy error")
+	}
+}
+
+func TestSSHBackendOpts(t *testing.T) {
+	cfg := &config.Config{
+		Interface: config.Interface{Device: "tun0"},
+		SSH: config.SSH{
+			Username: "user",
+			Host:     "ssh.example.com",
+			Port:     2222,
+			Args:     []string{"-o", "ProxyCommand=cloudflared access ssh --hostname %h"},
+		},
+		RelayPort: 12345,
+	}
+	backend := newSSH(cfg).(*sshBackend)
+	opts := backend.opts()
+	joined := strings.Join(opts, " ")
+	for _, want := range []string{
+		"-p 2222",
+		"-o ProxyCommand=cloudflared access ssh --hostname %h",
+		"-N -D 12345 user@ssh.example.com",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("opts = %q, want substring %q", joined, want)
+		}
+	}
+	if joined[len(joined)-len("user@ssh.example.com"):] != "user@ssh.example.com" {
+		t.Errorf("destination must be the last argument: %q", joined)
+	}
+
+	cfg.SSH.Port = 22
+	if got := strings.Join(newSSH(cfg).(*sshBackend).opts(), " "); strings.Contains(got, " -p 22 ") {
+		t.Errorf("opts = %q, default port 22 should be omitted", got)
+	}
+}
+
+func TestIsRetryableSSHError(t *testing.T) {
+	if !isRetryableSSHError(errors.New("ssh: No route to host")) {
+		t.Error("No route to host must be retryable")
+	}
+	if isRetryableSSHError(errors.New("ssh: permission denied")) {
+		t.Error("permission denied must not be retryable")
+	}
+}
+
+func TestNextPacket(t *testing.T) {
+	var buf []byte
+	buf = binary.BigEndian.AppendUint16(buf, 3)
+	buf = append(buf, 1, 2, 3)
+	buf = binary.BigEndian.AppendUint16(buf, 0)
+	buf = binary.BigEndian.AppendUint16(buf, 2)
+	buf = append(buf, 4, 5)
+
+	r := bytes.NewReader(buf)
+	p, err := nextPacket(r)
+	if err != nil || string(p) != string([]byte{1, 2, 3}) {
+		t.Fatalf("first nextPacket() = (%v, %v), want [1 2 3]", p, err)
+	}
+	p, err = nextPacket(r)
+	if err != nil || len(p) != 0 {
+		t.Fatalf("second nextPacket() = (%v, %v), want empty packet", p, err)
+	}
+	p, err = nextPacket(r)
+	if err != nil || string(p) != string([]byte{4, 5}) {
+		t.Fatalf("third nextPacket() = (%v, %v), want [4 5]", p, err)
+	}
+	if _, err := nextPacket(r); !errors.Is(err, io.EOF) {
+		t.Fatalf("EOF nextPacket() error = %v, want io.EOF", err)
+	}
+
+	truncated := []byte{0x00, 0x05, 0x01, 0x02}
+	if _, err := nextPacket(bytes.NewReader(truncated)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated nextPacket() error = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	got, err := parseRetryAfter("10", now)
+	if err != nil {
+		t.Fatalf("parseRetryAfter seconds error = %v", err)
+	}
+	if want := now.Add(10 * time.Second); !got.Equal(want) {
+		t.Fatalf("parseRetryAfter seconds = %s, want %s", got, want)
+	}
+
+	date := now.Add(15 * time.Second).Format(http.TimeFormat)
+	got, err = parseRetryAfter(date, now)
+	if err != nil {
+		t.Fatalf("parseRetryAfter date error = %v", err)
+	}
+	if want := now.Add(15 * time.Second); !got.Equal(want) {
+		t.Fatalf("parseRetryAfter date = %s, want %s", got, want)
+	}
+
+	if _, err := parseRetryAfter("invalid", now); err == nil {
+		t.Fatal("parseRetryAfter(invalid) error = nil, want error")
+	}
+}
+
+func TestDNSNameCapacity(t *testing.T) {
+	name, err := dns.ParseName("t.example.com")
+	if err != nil {
+		t.Fatalf("ParseName() error = %v", err)
+	}
+	if got := dnsNameCapacity(name); got <= 80 {
+		t.Fatalf("dnsNameCapacity() = %d, want > 80", got)
+	}
+}
+
+func TestChunks(t *testing.T) {
+	got := chunks([]byte("abcdefg"), 3)
+	want := []string{"abc", "def", "g"}
+	if len(got) != len(want) {
+		t.Fatalf("chunks() len = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if string(got[i]) != want[i] {
+			t.Errorf("chunks()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+type blockingPacketConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newBlockingPacketConn() *blockingPacketConn {
+	return &blockingPacketConn{closed: make(chan struct{})}
+}
+
+func (c *blockingPacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closed
+	return 0, nil, net.ErrClosed
+}
+
+func (c *blockingPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) { return len(p), nil }
+
+func (c *blockingPacketConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *blockingPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *blockingPacketConn) SetDeadline(time.Time) error      { return nil }
+func (c *blockingPacketConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *blockingPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestDNSPacketConnClose(t *testing.T) {
+	transport := newBlockingPacketConn()
+	conn := newDNSPacketConn(
+		transport,
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53},
+		dns.Name{},
+		testLogger(),
+	)
+
+	done := make(chan error, 1)
+	go func() { done <- conn.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dnsPacketConn.Close() deadlocked")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestHTTPPacketConnCloseUnblocksSenders(t *testing.T) {
+	started := make(chan struct{}, 4)
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	conn := newHTTPPacketConn(
+		context.Background(),
+		transport,
+		"https://dns.example/dns-query",
+		2,
+		testLogger(),
+	)
+	if _, err := conn.WriteTo([]byte{1, 2, 3}, turbotunnel.DummyAddr{}); err != nil {
+		t.Fatalf("WriteTo() error = %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP sender did not start request")
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- conn.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("httpPacketConn.Close() deadlocked")
+	}
+}
+
+func TestTLSPacketConnClose(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() { _ = serverConn.Close() })
+
+	conn, err := newTLSPacketConn(
+		context.Background(),
+		"127.0.0.1:853",
+		func(context.Context, string, string) (net.Conn, error) { return clientConn, nil },
+		testLogger(),
+	)
+	if err != nil {
+		t.Fatalf("newTLSPacketConn() error = %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- conn.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tlsPacketConn.Close() deadlocked")
+	}
+}

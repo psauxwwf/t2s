@@ -1,0 +1,250 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func TestDefaultSavesValidTemplate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "config.yaml")
+	if err := Default(path); err != nil {
+		t.Fatalf("Default() error = %v", err)
+	}
+
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New(default template) error = %v", err)
+	}
+	if cfg.Proxy.Type != TypeSocks {
+		t.Errorf("proxy type = %q, want %q", cfg.Proxy.Type, TypeSocks)
+	}
+	if !cfg.DNS.Enable || !cfg.DNS.Render || !cfg.DNS.Resolvectl {
+		t.Errorf("dns flags = %+v, want all true", cfg.DNS)
+	}
+	if cfg.RelayPort <= 0 || cfg.RelayPort > 65535 {
+		t.Errorf("relay port = %d, want 1..65535", cfg.RelayPort)
+	}
+}
+
+func TestDefaultUsesXDGConfigHome(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	if err := Default(""); err != nil {
+		t.Fatalf("Default(\"\") error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, configFileName)); err != nil {
+		t.Fatalf("default config was not created: %v", err)
+	}
+}
+
+func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
+	path := writeConfig(t, "proxy:\n  type: socks\n")
+
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if cfg.Interface.Device != "tun0" {
+		t.Errorf("device = %q, want tun0", cfg.Interface.Device)
+	}
+	if cfg.Interface.Metric != 512 {
+		t.Errorf("metric = %d, want 512", cfg.Interface.Metric)
+	}
+	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		if !slices.Contains(cfg.Interface.ExcludeNets, cidr) {
+			t.Errorf("exclude nets = %v, want %s", cfg.Interface.ExcludeNets, cidr)
+		}
+	}
+	if cfg.Socks.Proto != ProtoSocks {
+		t.Errorf("socks proto = %q, want %q", cfg.Socks.Proto, ProtoSocks)
+	}
+	if cfg.SSH.Port != 22 {
+		t.Errorf("ssh port = %d, want 22", cfg.SSH.Port)
+	}
+	if cfg.DNS.Enable || cfg.DNS.Render || cfg.DNS.Resolvectl {
+		t.Errorf("omitted dns bools must default to false: %+v", cfg.DNS)
+	}
+	if cfg.DNS.Records == nil {
+		t.Error("dns.records must be initialized to a non-nil map")
+	}
+}
+
+func TestNewValidatesSocksProtoOnlyForSocksProxy(t *testing.T) {
+	sshPath := writeConfig(t, `proxy:
+  type: ssh
+socks:
+  proto: invalid
+`)
+	if _, err := New(sshPath); err != nil {
+		t.Fatalf("ssh config with unused invalid socks.proto error = %v", err)
+	}
+
+	socksPath := writeConfig(t, `proxy:
+  type: socks
+socks:
+  proto: invalid
+`)
+	_, err := New(socksPath)
+	if !errors.Is(err, ErrProtoContains) {
+		t.Fatalf("New() error = %v, want ErrProtoContains", err)
+	}
+}
+
+func TestNewValidatesProxyAndDNS(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "unsupported proxy",
+			content: "proxy:\n  type: unknown\n",
+			want:    "unsupported proxy type",
+		},
+		{
+			name:    "dns without listen",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  resolvers:\n    - ip: 1.1.1.1\n",
+			want:    "dns.listen",
+		},
+		{
+			name:    "dns without resolvers",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n",
+			want:    "dns.resolvers",
+		},
+		{
+			name:    "invalid resolver proto",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: bad\n      port: 53\n",
+			want:    "unsupported",
+		},
+		{
+			name:    "invalid resolver port",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: udp\n      port: 70000\n",
+			want:    "port",
+		},
+		{
+			name:    "invalid static record",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  records:\n    test.lan: not-an-ip\n",
+			want:    "IPv4",
+		},
+		{
+			name:    "invalid resolver rule",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: udp\n      port: 53\n      rule: \"[\"\n",
+			want:    "compile dns rule",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(writeConfig(t, tt.content))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("New() error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewAppliesResolverDefaults(t *testing.T) {
+	path := writeConfig(t, `proxy:
+  type: socks
+dns:
+  listen: 127.0.0.1
+  resolvers:
+    - ip: 1.1.1.1
+      rule: ".*"
+`)
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if len(cfg.DNS.Resolvers) != 1 {
+		t.Fatalf("resolvers = %d, want 1", len(cfg.DNS.Resolvers))
+	}
+	resolver := cfg.DNS.Resolvers[0]
+	if resolver.Proto != "udp" || resolver.Port != 53 || resolver.Re == nil {
+		t.Errorf("resolver defaults = %+v, want udp/53 and compiled rule", resolver)
+	}
+}
+
+func TestNewMissingConfig(t *testing.T) {
+	_, err := New(filepath.Join(t.TempDir(), "missing.yaml"))
+	if !errors.Is(err, ErrNotExists) {
+		t.Fatalf("New() error = %v, want ErrNotExists", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("New() error = %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestSaveLoadRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := defaultConfig()
+	cfg.Proxy.Type = TypeChisel
+	cfg.Chisel.Server = "https://1.1.1.1"
+	cfg.DNS.Enable = false
+
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	loaded, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if loaded.Proxy.Type != TypeChisel {
+		t.Errorf("proxy type = %q, want %q", loaded.Proxy.Type, TypeChisel)
+	}
+	if loaded.Chisel.Server != "https://1.1.1.1" {
+		t.Errorf("chisel server = %q", loaded.Chisel.Server)
+	}
+	if loaded.Chisel.IP != "1.1.1.1" {
+		t.Errorf("chisel IP = %q, want 1.1.1.1", loaded.Chisel.IP)
+	}
+	if loaded.DNS.Enable {
+		t.Error("dns.enable should stay false after round trip")
+	}
+}
+
+func TestResolverIPLiteralHosts(t *testing.T) {
+	tests := []struct {
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{input: "udp://1.1.1.1:53", want: "1.1.1.1"},
+		{input: "udp://1.1.1.1", want: "1.1.1.1"},
+		{input: "dot://8.8.8.8", want: "8.8.8.8"},
+		{input: "https://1.1.1.1/dns-query", want: "1.1.1.1"},
+		{input: "8.8.8.8:53", want: "8.8.8.8"},
+		{input: "8.8.8.8", want: "8.8.8.8"},
+		{input: "tcp://1.1.1.1", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			got, err := resolverIP(tt.input)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("resolverIP(%q) error = nil, want error", tt.input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolverIP(%q) error = %v", tt.input, err)
+			}
+			if got != tt.want {
+				t.Fatalf("resolverIP(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}

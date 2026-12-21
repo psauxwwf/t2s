@@ -1,82 +1,121 @@
+// Package tun implements pluggable tun2socks tunnel backends.
 package tun
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"net"
+	"sync"
 	_ "unsafe"
 
 	"github.com/xjasonlyu/tun2socks/v2/dialer"
 	"github.com/xjasonlyu/tun2socks/v2/engine"
+
+	"t2s/internal/config"
 )
 
-type Tunnable interface {
-	Run() chan error
-	Device() string
-	Host() string
+// Backend is a tunnel backend that runs a tun2socks engine.
+type Backend interface {
+	// Run starts the backend and returns a channel that may receive a runtime
+	// error. The backend stops when ctx is canceled or Stop is called.
+	Run(ctx context.Context) <-chan error
+	// Stop releases backend resources.
 	Stop() error
+	// Device returns the tun device name.
+	Device() string
+	// Host returns a host or IP that must bypass the tunnel, or an empty string.
+	Host() string
 }
 
-type Tun struct {
-	engine *engine.Key
-	host   string
-	device string
+// New creates the backend configured by cfg.Proxy.Type.
+func New(cfg *config.Config, logger *slog.Logger) (Backend, error) {
+	switch cfg.Proxy.Type {
+	case config.TypeSocks:
+		return newSocks(cfg), nil
+	case config.TypeSSH:
+		return newSSH(cfg), nil
+	case config.TypeChisel:
+		return newChisel(cfg, logger), nil
+	case config.TypeDNSTT:
+		return newDNSTT(cfg, logger), nil
+	default:
+		return nil, fmt.Errorf("unsupported proxy type %q", cfg.Proxy.Type)
+	}
 }
 
-func (t *Tun) Device() string { return t.device }
-func (t *Tun) Host() string   { return t.host }
+func report(errch chan<- error, err error) {
+	select {
+	case errch <- err:
+	default:
+	}
+}
 
+// engineStart and engineStop call unexported tun2socks engine functions because
+// the exported engine.Start/Stop wrappers terminate the process via log.Fatalf
+// instead of returning errors.
+//
 //go:linkname engineStart github.com/xjasonlyu/tun2socks/v2/engine.start
 func engineStart() error
 
 //go:linkname engineStop github.com/xjasonlyu/tun2socks/v2/engine.stop
 func engineStop() error
 
-func New(
-	_device string,
-	proto string,
-	username, password, host, args string,
-	port int,
-) *Tun {
-	return &Tun{
-		engine: &engine.Key{
-			Device:   fmt.Sprintf("tun://%s", _device),
+type tunnel struct {
+	key    *engine.Key
+	host   string
+	device string
+
+	stopOnce sync.Once
+	stopErr  error
+}
+
+func newTunnel(device, proto, username, password, host, args string, port int) *tunnel {
+	return &tunnel{
+		key: &engine.Key{
+			Device:   fmt.Sprintf("tun://%s", device),
 			LogLevel: "silent",
-			Proxy: proxy(
-				proto,
-				username, password, host, args,
-				port,
-			),
+			Proxy:    proxyURL(proto, username, password, host, args, port),
 		},
 		host:   host,
-		device: _device,
+		device: device,
 	}
 }
 
-func (t Tun) Run() chan error {
-	var errch = make(chan error, 1)
+func (t *tunnel) Device() string { return t.device }
+func (t *tunnel) Host() string   { return t.host }
 
+func (t *tunnel) start(ctx context.Context) chan error {
+	errch := make(chan error, 1)
 	net.DefaultResolver.PreferGo = true
 	net.DefaultResolver.Dial = dialer.DialContext
 
-	engine.Insert(t.engine)
+	engine.Insert(t.key)
 	if err := engineStart(); err != nil {
-		errch <- fmt.Errorf("fatal error in interface engine: %w", err)
+		errch <- fmt.Errorf("start tun engine: %w", err)
+		return errch
 	}
+	go func() {
+		<-ctx.Done()
+		_ = t.Stop()
+	}()
 	return errch
 }
 
-func (t Tun) Stop() error {
-	if err := engineStop(); err != nil {
-		return fmt.Errorf("failed to stop interface engine: %w", err)
-	}
-	return nil
+func (t *tunnel) Run(ctx context.Context) <-chan error {
+	return t.start(ctx)
 }
 
-func proxy(
-	proto string,
-	username, password, host, args string,
-	port int,
-) string {
+func (t *tunnel) Stop() error {
+	t.stopOnce.Do(func() {
+		if err := engineStop(); err != nil {
+			t.stopErr = fmt.Errorf("stop tun engine: %w", err)
+		}
+	})
+	return t.stopErr
+}
+
+func proxyURL(proto, username, password, host, args string, port int) string {
 	var s = fmt.Sprintf("%s://", proto)
 	if username != "" && password != "" {
 		s += fmt.Sprintf("%s:%s@", username, password)

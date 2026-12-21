@@ -1,58 +1,62 @@
 package tun
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"t2s/internal/config"
-
 	"t2s/pkg/shell"
 )
 
-type ssh struct {
-	username, host  string
-	args            []string
-	port, localPort int
-	sshPID          int
-	*Tun
+type sshBackend struct {
+	username  string
+	host      string
+	args      []string
+	port      int
+	localPort int
+	*tunnel
 }
 
-func wrapSsh(
-	config *config.Config,
-	tun *Tun,
-) *ssh {
-	return &ssh{
-		config.Ssh.Username, config.Ssh.Host, config.Ssh.Args,
-		config.Ssh.Port, config.RelayPort,
-		0,
-		tun,
+func newSSH(cfg *config.Config) Backend {
+	return &sshBackend{
+		username:  cfg.SSH.Username,
+		host:      cfg.SSH.Host,
+		args:      cfg.SSH.Args,
+		port:      cfg.SSH.Port,
+		localPort: cfg.RelayPort,
+		tunnel: newTunnel(
+			cfg.Interface.Device,
+			config.ProtoSocks,
+			"",
+			"",
+			"127.0.0.1",
+			"",
+			cfg.RelayPort,
+		),
 	}
 }
 
-func (s *ssh) Host() string { return s.host }
+func (s *sshBackend) Host() string { return s.host }
 
-func Ssh(_config *config.Config) (Tunnable, error) {
-	return wrapSsh(
-		_config,
-		New(
-			_config.Interface.Device,
-			config.ProtoSocks,
-			"", "", "127.0.0.1", "",
-			_config.RelayPort,
-		),
-	), nil
-}
-
-func (s *ssh) Run() chan error {
-	var errch = s.Tun.Run()
+func (s *sshBackend) Run(ctx context.Context) <-chan error {
+	errch := s.tunnel.start(ctx)
 	go func() {
-		if _, err := shell.New("ssh", s.sshOpts()...).Run(); err != nil {
-			if isRetryableSSHError(err) {
-				errch <- fmt.Errorf("ssh network error: %w", err)
+		if _, err := shell.NewContext(ctx, "ssh", s.opts()...).Run(); err != nil {
+			if ctx.Err() != nil {
 				return
 			}
-			errch <- fmt.Errorf("ssh error: %w", err)
+			if isRetryableSSHError(err) {
+				report(errch, fmt.Errorf("ssh network error: %w", err))
+				return
+			}
+			report(errch, fmt.Errorf("ssh: %w", err))
 			return
+		}
+		if ctx.Err() == nil {
+			report(errch, errors.New("ssh exited unexpectedly"))
 		}
 	}()
 	return errch
@@ -66,21 +70,19 @@ func isRetryableSSHError(err error) bool {
 		strings.Contains(msg, "Temporary failure in name resolution")
 }
 
-func (s *ssh) sshOpts() []string {
-	var opts = []string{
+func (s *sshBackend) opts() []string {
+	opts := []string{
 		"-o", "ExitOnForwardFailure=yes",
 		"-o", "ConnectTimeout=10",
 	}
 	if s.port != 22 {
-		opts = append(opts, []string{"-p", fmt.Sprint(s.port)}...)
+		opts = append(opts, "-p", strconv.Itoa(s.port))
 	}
-	opts = append(opts, []string{
-		"-D", fmt.Sprint(s.localPort),
-		fmt.Sprintf("%s@%s", s.username, s.host),
+	opts = append(opts, s.args...)
+	opts = append(opts,
 		"-N",
-	}...)
-	if len(s.args) != 0 {
-		opts = append(opts, s.args...)
-	}
+		"-D", strconv.Itoa(s.localPort),
+		fmt.Sprintf("%s@%s", s.username, s.host),
+	)
 	return opts
 }

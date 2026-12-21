@@ -1,4 +1,5 @@
 /config.override.yaml
+/.env
 /bin
 /db
 /dnstt-client-linux-amd64
@@ -6,6 +7,5 @@
 # opensrc - source code for packages
 opensrc/
 /t2s.json
-/dnstt
 /build.env
 /.opencode/plans/

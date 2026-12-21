@@ -2,23 +2,22 @@
 # yaml-language-server: $schema=https://taskfile.dev/schema.json
 version: "3"
 
-dotenv: ["build.env"]
-
 vars:
   GOBIN: go
-  LDFLAGS: "-extldflags '-static' -w -s -buildid="
-  GCFLAGS: "all=-dwarf=false -l"
+  GO_PACKAGES: "./..."
   BIN: "{{.ROOT_DIR}}/bin"
   APP: t2s
   APP_BIN: "{{.BIN}}/{{.APP}}"
   REPO_NAME:
     sh: basename "{{.ROOT_DIR}}"
   RELEASE_LINUX_ARCHIVE: "{{.BIN}}/{{.REPO_NAME}}_linux_amd64.tar.gz"
-
-env:
-  CGO_ENABLED: "0"
-  GOARCH: amd64
-  GOOS: linux
+  VERSION:
+    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  COMMIT:
+    sh: git rev-parse --short HEAD 2>/dev/null || echo none
+  LDFLAGS: "-extldflags '-static' -w -s -buildid="
+  GCFLAGS: "all=-dwarf=false -l"
+  VERSION_LDFLAGS: "-X main.version={{.VERSION}} -X main.commit={{.COMMIT}}"
 
 tasks:
   setup:
@@ -28,45 +27,74 @@ tasks:
     cmds:
       - mkdir -p "{{.BIN}}"
 
+  check:
+    desc: Run Go static analysis
+    dir: "{{.ROOT_DIR}}"
+    cmds:
+      - "{{.GOBIN}} vet {{.GO_PACKAGES}}"
+      - "{{.GOBIN}} fmt {{.GO_PACKAGES}}"
+      - "{{.GOBIN}} fix {{.GO_PACKAGES}}"
+
+  test:
+    desc: Run Go tests and race detector
+    dir: "{{.ROOT_DIR}}"
+    deps: [check]
+    cmds:
+      - "{{.GOBIN}} test {{.GO_PACKAGES}}"
+      - "{{.GOBIN}} test -race {{.GO_PACKAGES}}"
+
   build:
     desc: Build the static Linux amd64 binary
     dir: "{{.ROOT_DIR}}"
-    deps: [setup]
+    env:
+      CGO_ENABLED: "0"
+      GOARCH: amd64
+      GOOS: linux
+    deps: [setup, check]
     cmds:
       - >
         {{.GOBIN}} build
         -tags netgo
-        -ldflags="{{.LDFLAGS}}"
+        -ldflags="{{.LDFLAGS}} {{.VERSION_LDFLAGS}}"
         -trimpath
         -gcflags="{{.GCFLAGS}}"
-        -o "{{.APP_BIN}}"
+        -o {{.APP_BIN | quote}}
         ./cmd/{{.APP}}
-      - strip "{{.APP_BIN}}"
-      - objcopy --strip-unneeded "{{.APP_BIN}}"
 
   release:
     desc: Build and publish a GitHub release
     dir: "{{.ROOT_DIR}}"
+    requires:
+      vars: [VERSION]
     deps: [build]
     cmds:
       - tar -czf "{{.RELEASE_LINUX_ARCHIVE}}" -C "{{.BIN}}" "{{.APP}}"
-      - |
-        TAG=$(date +v%m.%d.%H)
-        gh release create "$TAG" "{{.RELEASE_LINUX_ARCHIVE}}"
+      - gh release create "{{.VERSION}}" "{{.RELEASE_LINUX_ARCHIVE}}" --target "$(git rev-parse HEAD)" --generate-notes
 
-  build:docker:dnstt:
-    desc: build docker dnstt server image
+  dnstt:build:
+    desc: Build the dnstt server Docker image
+    dir: "{{.ROOT_DIR}}/dnstt"
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required
     cmds:
-      - docker compose -f docker-compose.dnstt.yaml build
+      - docker compose build
 
-  docker:dnstt:up:
-    desc: build docker dnstt server and up image
+  dnstt:up:
+    desc: Build and start dnstt with docker compose
+    dir: "{{.ROOT_DIR}}/dnstt"
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required
     cmds:
-      - docker compose -f docker-compose.dnstt.yaml up --build --force-recreate
+      - docker compose up --build --force-recreate
 
-  docker:dnstt:push:
-    desc: push docker dnstt server image
-    deps:
-      - build:docker:dnstt
+  dnstt:push:
+    desc: Push the dnstt server Docker image
+    dir: "{{.ROOT_DIR}}/dnstt"
+    deps: [dnstt:build]
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required
     cmds:
-      - docker compose -f docker-compose.dnstt.yaml push
+      - docker compose push

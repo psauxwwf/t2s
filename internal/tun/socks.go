@@ -1,26 +1,15 @@
 package tun
 
-import (
-	"t2s/internal/config"
-)
+import "t2s/internal/config"
 
-type socks struct {
-	*Tun
-}
-
-func wrapSocks(tun *Tun) *socks {
-	return &socks{
-		tun,
-	}
-}
-
-func Socks(_config *config.Config) (Tunnable, error) {
-	return wrapSocks(
-		New(
-			_config.Interface.Device,
-			_config.Socks.Proto,
-			_config.Socks.Username, _config.Socks.Password, _config.Socks.Host, _config.Socks.Args,
-			_config.Socks.Port,
-		),
-	), nil
+func newSocks(cfg *config.Config) Backend {
+	return newTunnel(
+		cfg.Interface.Device,
+		cfg.Socks.Proto,
+		cfg.Socks.Username,
+		cfg.Socks.Password,
+		cfg.Socks.Host,
+		cfg.Socks.Args,
+		cfg.Socks.Port,
+	)
 }

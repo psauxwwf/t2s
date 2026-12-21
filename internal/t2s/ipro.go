@@ -5,91 +5,96 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+
 	"t2s/pkg/shell"
 )
 
-func iprosh() (string, error) {
+func ipRouteShowDefault() (string, error) {
 	out, err := shell.New("ip", "ro", "sh", "default").Run()
 	if err != nil {
-		return "", fmt.Errorf("failed to get default gateway: %w", err)
+		return "", fmt.Errorf("get default gateway: %w", err)
 	}
-	if lines := strings.Split(out, "\n"); len(lines) > 0 {
-		return lines[0], nil
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return "", fmt.Errorf("get first line of default gateways: empty output")
 	}
-	return "", fmt.Errorf("failed to get first line of default gateways")
+	return lines[0], nil
 }
 
-type Ipro struct {
-	iprosh       string
-	s            []string
+type gateway struct {
+	device  string
+	address string
+}
+
+type ipro struct {
+	route        []string
 	metric       int
 	metricExists bool
-	defgate      Gateway
+	raised       bool
+	defgate      gateway
 }
 
-func getIpro(metricDefault int) (*Ipro, error) {
-	_iprosh, err := iprosh()
+func getIpro(metricDefault int, logger *slog.Logger) (*ipro, error) {
+	line, err := ipRouteShowDefault()
 	if err != nil {
 		return nil, err
 	}
-	_s := strings.Fields(strings.TrimSpace(_iprosh))
-	if len(_s) < 4 {
-		return nil, fmt.Errorf("default gateway line is too short")
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) < 4 {
+		return nil, fmt.Errorf("default gateway line is too short: %q", line)
 	}
-	_metric, _metricExists := getMetric(_s, metricDefault)
-	_defgate, err := getDefaultGateway(_s)
+
+	metric, metricExists := getMetric(fields, metricDefault, logger)
+	defgate, err := getDefaultGateway(fields)
 	if err != nil {
 		return nil, err
 	}
-	return &Ipro{
-		iprosh:       _iprosh,
-		s:            _s,
-		metric:       _metric,
-		metricExists: _metricExists,
-		defgate:      _defgate,
+	return &ipro{
+		route:        fields,
+		metric:       metric,
+		metricExists: metricExists,
+		defgate:      defgate,
 	}, nil
 }
 
-func getDefaultGateway(s []string) (Gateway, error) {
-	var g Gateway
-	for i, entry := range s {
+func getDefaultGateway(fields []string) (gateway, error) {
+	var g gateway
+	for i, entry := range fields {
 		switch entry {
 		case "via":
-			if i+1 < len(s) {
-				g.address = s[i+1]
+			if i+1 < len(fields) {
+				g.address = fields[i+1]
 			}
 		case "dev":
-			if i+1 < len(s) {
-				g.device = s[i+1]
+			if i+1 < len(fields) {
+				g.device = fields[i+1]
 			}
 		}
 	}
 	if g.address == "" {
-		return g, fmt.Errorf("default gateway address not found in %q", strings.Join(s, " "))
+		return g, fmt.Errorf("default gateway address not found in %q", strings.Join(fields, " "))
 	}
 	if g.device == "" {
-		return g, fmt.Errorf("default gateway device not found in %q", strings.Join(s, " "))
+		return g, fmt.Errorf("default gateway device not found in %q", strings.Join(fields, " "))
 	}
 	return g, nil
 }
 
-func getMetric(s []string, metric int) (int, bool) {
-	metricExists := false
-	for i, entry := range s {
+func getMetric(fields []string, metric int, logger *slog.Logger) (int, bool) {
+	for i, entry := range fields {
 		if entry != "metric" {
 			continue
 		}
-		if i+1 >= len(s) {
-			break
+		if i+1 >= len(fields) {
+			return metric, false
 		}
-		metricExists = true
-		if m, err := strconv.Atoi(s[i+1]); err == nil && metric >= m {
-			slog.Warn("metric adjusted", "default_metric", metric, "existing_metric", m, "set_metric", m/2)
-			return m / 2, metricExists
+		existing, err := strconv.Atoi(fields[i+1])
+		if err == nil && metric >= existing {
+			adjusted := existing / 2
+			logger.Warn("metric adjusted", "default_metric", metric, "existing_metric", existing, "set_metric", adjusted)
+			return adjusted, true
 		}
-		// return metric
-		break
+		return metric, true
 	}
-	// return 0
-	return metric, metricExists
+	return metric, false
 }

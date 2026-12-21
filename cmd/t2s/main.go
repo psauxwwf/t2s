@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/charmbracelet/fang"
+	"charm.land/fang/v2"
 	"github.com/spf13/cobra"
 
 	"t2s/internal/config"
@@ -19,7 +22,10 @@ import (
 	"t2s/pkg/shell"
 )
 
-var version = "dev"
+var (
+	version = "dev"
+	commit  = "none"
+)
 
 const (
 	dst         = "/usr/local/bin/t2s"
@@ -44,6 +50,7 @@ WantedBy=multi-user.target
 `
 )
 
+// Exit codes. fatalCode is referenced by systemd RestartForceExitStatus.
 const (
 	_ int = iota
 	configCode
@@ -79,34 +86,73 @@ func newExitError(code int, err error) error {
 }
 
 func main() {
-	if err := fang.Execute(context.Background(), rootCmd(), fang.WithoutVersion()); err != nil {
-		if err, ok := errors.AsType[*exitError](err); ok {
-			fmt.Println(err.err)
-			os.Exit(err.code)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	v := strings.TrimSpace(version)
+	if v == "" {
+		v = "dev"
+	}
+	c := strings.TrimSpace(commit)
+	if c == "" {
+		c = "none"
+	}
+
+	if err := fang.Execute(ctx, rootCmd(),
+		fang.WithVersion(v),
+		fang.WithCommit(c),
+	); err != nil {
+		if exitErr, ok := errors.AsType[*exitError](err); ok {
+			os.Exit(exitErr.code)
 		}
-		fmt.Println(err)
-		os.Exit(fatalCode)
+		os.Exit(1)
 	}
 }
 
-func rootCmd() *cobra.Command {
-	var (
-		path    string
-		level   string
-		logFile string
-	)
+type options struct {
+	configPath  string
+	logFile     string
+	level       string
+	parsedLevel slog.Level
+}
 
-	runE := func(_ *cobra.Command, _ []string) error {
-		if err := run(path, 0, false); err != nil {
+func (o *options) newLogger(stderr io.Writer) (*slog.Logger, func() error, error) {
+	text := slog.NewTextHandler(stderr, &slog.HandlerOptions{
+		AddSource: true,
+		Level:     o.parsedLevel,
+	})
+	logger := slog.New(text)
+	if o.logFile == "" {
+		return logger, func() error { return nil }, nil
+	}
+
+	file, err := os.OpenFile(o.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open log file %q: %w", o.logFile, err)
+	}
+	logger = slog.New(slog.NewMultiHandler(
+		text,
+		slog.NewJSONHandler(file, &slog.HandlerOptions{
+			AddSource: true,
+			Level:     o.parsedLevel,
+		}),
+	))
+	return logger, file.Close, nil
+}
+
+func rootCmd() *cobra.Command {
+	opts := &options{}
+
+	runE := func(cmd *cobra.Command, _ []string) error {
+		if err := runTunnel(cmd.Context(), opts, 0, false, cmd.ErrOrStderr()); err != nil {
 			return newExitError(fatalCode, err)
 		}
 		return nil
 	}
 
 	root := &cobra.Command{
-		Use:     "t2s",
-		Version: currentVersion(),
-		Short:   "Route system traffic through proxy tunnel",
+		Use:   "t2s",
+		Short: "Route system traffic through proxy tunnel",
 		Long: `t2s creates a local tun interface, starts a tun2socks relay, and routes
 default traffic through a selected proxy backend.
 
@@ -135,6 +181,7 @@ Privileges:
 Global flags:
   --config <path>   path to config yaml
   --log-file <path> write JSON logs to file (optional)
+  --level <level>   log level (debug, info, warn, error)
 
 Run flags:
   --timeout <sec>   stop after timeout seconds (0 = no timeout)
@@ -177,48 +224,22 @@ Operational notes:
   t2s repair --config /etc/t2s/config.yaml
 
   # See detailed config variants in README.md`,
-		RunE: runE,
+		Args:          cobra.NoArgs,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		RunE:          runE,
 		PersistentPreRunE: func(_ *cobra.Command, _ []string) error {
-			var parsedLevel slog.Level
-			if err := parsedLevel.UnmarshalText([]byte(level)); err != nil {
-				fmt.Fprintf(os.Stderr, "invalid log level %q: %v\n", level, err)
-				return newExitError(initCode, err)
+			if err := opts.parsedLevel.UnmarshalText([]byte(opts.level)); err != nil {
+				return newExitError(initCode, fmt.Errorf("invalid log level %q: %w", opts.level, err))
 			}
-
-			text := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-				AddSource: true,
-				Level:     parsedLevel,
-			})
-
-			log := slog.New(text)
-			if logFile != "" {
-				f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "failed to open log file %q: %v\n", logFile, err)
-					return newExitError(initCode, err)
-				}
-
-				log = slog.New(
-					slog.NewMultiHandler(
-						text,
-						slog.NewJSONHandler(f, &slog.HandlerOptions{
-							AddSource: true,
-							Level:     parsedLevel,
-						}),
-					),
-				)
-			}
-
-			slog.SetDefault(log)
 			return nil
 		},
 	}
 
-	root.PersistentFlags().StringVar(&path, "config", "", "path to config")
-	root.PersistentFlags().StringVar(&logFile, "log-file", "", "path to JSON log file (optional)")
-	root.PersistentFlags().StringVar(&level, "level", "info", "log level (debug, info, warn, error)")
+	root.PersistentFlags().StringVar(&opts.configPath, "config", "", "path to config")
+	root.PersistentFlags().StringVar(&opts.logFile, "log-file", "", "path to JSON log file (optional)")
+	root.PersistentFlags().StringVar(&opts.level, "level", "info", "log level (debug, info, warn, error)")
 
-	runTimeout := 0
 	runCmd := &cobra.Command{
 		Use:   "run",
 		Short: "Start tunnel routing",
@@ -229,13 +250,19 @@ This is the default action when t2s is called without a subcommand.`,
 		Example: `  t2s run --config /etc/t2s/config.yaml
   t2s --config /etc/t2s/config.yaml
   t2s run --config /etc/t2s/config.yaml --timeout 300`,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := run(path, runTimeout, false); err != nil {
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			timeoutSec, err := cmd.Flags().GetInt("timeout")
+			if err != nil {
+				return newExitError(initCode, err)
+			}
+			if err := runTunnel(cmd.Context(), opts, time.Duration(timeoutSec)*time.Second, false, cmd.ErrOrStderr()); err != nil {
 				return newExitError(fatalCode, err)
 			}
 			return nil
 		},
 	}
+	var runTimeout int
 	runCmd.Flags().IntVar(&runTimeout, "timeout", 0, "timeout before exit")
 	root.AddCommand(runCmd)
 
@@ -246,8 +273,9 @@ This is the default action when t2s is called without a subcommand.`,
 when /etc/resolv.conf symlink or interface DNS state is broken.`,
 		Example: `  t2s repair
   t2s repair --config /etc/t2s/config.yaml`,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := run(path, 0, true); err != nil {
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := runTunnel(cmd.Context(), opts, 0, true, cmd.ErrOrStderr()); err != nil {
 				return newExitError(fatalCode, err)
 			}
 			return nil
@@ -261,8 +289,9 @@ when /etc/resolv.conf symlink or interface DNS state is broken.`,
 If --config is omitted, default path is ~/.config/t2s/config.yaml.`,
 		Example: `  t2s save
   t2s save --config /etc/t2s/config.yaml`,
+		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := config.Default(path); err != nil {
+			if err := config.Default(opts.configPath); err != nil {
 				return newExitError(configCode, err)
 			}
 			return nil
@@ -272,13 +301,17 @@ If --config is omitted, default path is ~/.config/t2s/config.yaml.`,
 	service := &cobra.Command{
 		Use:   "service",
 		Short: "Install or uninstall system integration",
-		Long: `Setup manages local installation artifacts for t2s.
+		Long: `Service manages local installation artifacts for t2s.
 
 Subcommands:
   - install   copy running binary to /usr/local/bin and create systemd unit
   - uninstall stop/disable service and remove systemd unit file
 
 Requires superuser privileges.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return cmd.Help()
+		},
 	}
 
 	service.AddCommand(&cobra.Command{
@@ -286,8 +319,9 @@ Requires superuser privileges.`,
 		Short: "Install binary and create systemd unit",
 		Example: `  t2s service install
   sudo t2s service install`,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := install(); err != nil {
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := runService(opts, cmd.ErrOrStderr(), true); err != nil {
 				return newExitError(installCode, err)
 			}
 			return nil
@@ -299,8 +333,9 @@ Requires superuser privileges.`,
 		Short: "Disable service and remove systemd unit",
 		Example: `  t2s service uninstall
   sudo t2s service uninstall`,
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := uninstall(); err != nil {
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := runService(opts, cmd.ErrOrStderr(), false); err != nil {
 				return newExitError(installCode, err)
 			}
 			return nil
@@ -308,19 +343,80 @@ Requires superuser privileges.`,
 	})
 
 	root.AddCommand(service)
-
 	return root
 }
 
-func currentVersion() string {
-	v := strings.TrimSpace(version)
-	if v == "" {
-		return "dev"
+func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair bool, stderr io.Writer) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return v
+	action := "run"
+	if repair {
+		action = "repair"
+	}
+
+	logger, closeLog, err := opts.newLogger(stderr)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := closeLog(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close log file: %w", closeErr))
+		}
+	}()
+
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("%s requires superuser privileges", action)
+	}
+
+	cfg, err := config.New(opts.configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	dnsSvc, err := dns.New(cfg.DNS, logger)
+	if err != nil {
+		return fmt.Errorf("create dns: %w", err)
+	}
+
+	if repair {
+		if err := dnsSvc.Repair(); err != nil {
+			return fmt.Errorf("repair dns: %w", err)
+		}
+		logger.Info("dns repair complete")
+		return nil
+	}
+
+	logger.Info("local relay port", "port", cfg.RelayPort)
+
+	tunnel, err := t2s.New(cfg, dnsSvc, logger)
+	if err != nil {
+		return fmt.Errorf("init tunnel: %w", err)
+	}
+	if err := tunnel.Run(ctx, timeout); err != nil {
+		return fmt.Errorf("run tunnel: %w", err)
+	}
+	return nil
 }
 
-func install() error {
+func runService(opts *options, stderr io.Writer, installMode bool) (err error) {
+	logger, closeLog, err := opts.newLogger(stderr)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := closeLog(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close log file: %w", closeErr))
+		}
+	}()
+
+	if installMode {
+		return install(logger)
+	}
+	return uninstall(logger)
+}
+
+func install(logger *slog.Logger) error {
 	if os.Geteuid() != 0 {
 		return errors.New("install must be run as superuser")
 	}
@@ -329,89 +425,36 @@ func install() error {
 	if err != nil {
 		return fmt.Errorf("resolve executable path: %w", err)
 	}
-
 	if err := fs.CopyFile(exe, dst); err != nil {
 		return fmt.Errorf("copy binary to %q: %w", dst, err)
 	}
-
 	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
 		return fmt.Errorf("write systemd unit %q: %w", unitPath, err)
 	}
-
 	if _, err := shell.New("systemctl", "daemon-reload").Run(); err != nil {
 		return fmt.Errorf("reload systemd units: %w", err)
 	}
 
-	slog.Info("complete", "binary", dst, "unit", unitPath)
-	slog.Info("run", "cmd", "systemctl enable --now t2s")
+	logger.Info("complete", "binary", dst, "unit", unitPath)
+	logger.Info("run", "cmd", "systemctl enable --now "+serviceName)
 	return nil
 }
 
-func uninstall() error {
+func uninstall(logger *slog.Logger) error {
 	if os.Geteuid() != 0 {
 		return errors.New("uninstall must be run as superuser")
 	}
 
 	if _, _, err := shell.New("systemctl", "disable", "--now", serviceName).RunCode(); err != nil {
-		slog.Warn("failed to disable/stop service", "service", serviceName, "error", err)
+		logger.Warn("failed to disable/stop service", "service", serviceName, "error", err)
 	}
-
 	if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove systemd unit %q: %w", unitPath, err)
 	}
-
 	if _, err := shell.New("systemctl", "daemon-reload").Run(); err != nil {
 		return fmt.Errorf("reload systemd units: %w", err)
 	}
 
-	slog.Info("complete", "unit", unitPath)
-	return nil
-}
-
-func run(path string, timeout int, repair bool) error {
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("this must be superuser")
-	}
-
-	_config, err := config.New(path)
-	if err != nil {
-		return fmt.Errorf("config parse error: %w", err)
-	}
-
-	_dns, err := dns.New(
-		_config.Dns.Listen,
-		_config.Dns.Search,
-		_config.Dns.Resolvers,
-		*_config.Dns.Enable,
-		*_config.Dns.Render,
-		*_config.Dns.Resolvectl,
-		_config.Dns.Records,
-	)
-	if err != nil {
-		return fmt.Errorf("dns error: %w", err)
-	}
-
-	if repair {
-		if err := _dns.Repair(); err != nil {
-			return fmt.Errorf("dns repair error: %w", err)
-		}
-		slog.Info("dns repair complete")
-		return nil
-	}
-
-	slog.Info("local relay port", "port", _config.RelayPort)
-
-	_t2s, err := t2s.New(_config, _dns)
-	if err != nil {
-		return fmt.Errorf("fatal init error: %w", err)
-	}
-
-	if err := _t2s.Run(
-		make(chan os.Signal, 1),
-		time.Duration(timeout)*time.Second,
-	); err != nil {
-		return fmt.Errorf("fatal runtime error: %w", err)
-	}
-
+	logger.Info("complete", "unit", unitPath)
 	return nil
 }

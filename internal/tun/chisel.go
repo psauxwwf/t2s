@@ -2,94 +2,116 @@ package tun
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
-	"t2s/internal/config"
+	chclient "github.com/jpillora/chisel/client"
 
-	client "github.com/jpillora/chisel/client"
+	"t2s/internal/config"
 )
 
-type chisel struct {
-	server, username, password, proxy string
-	ip                                string
-	relayport                         int
-	*Tun
+const (
+	chiselKeepAlive    = 25 * time.Second
+	chiselReadyTimeout = 10 * time.Second
+)
+
+type chiselBackend struct {
+	server    string
+	username  string
+	password  string
+	proxy     string
+	ip        string
+	relayPort int
+	logger    *slog.Logger
+	client    *chclient.Client
+	*tunnel
 }
 
-func wrapChisel(
-	config *config.Config,
-	tun *Tun,
-) *chisel {
-	return &chisel{
-		config.Chisel.Server, config.Chisel.Username, config.Chisel.Password, config.Chisel.Proxy,
-		config.Chisel.IP,
-		config.RelayPort,
-		tun,
-	}
-}
-
-func (c *chisel) Host() string { return c.ip }
-
-func Chisel(_config *config.Config) (Tunnable, error) {
-	return wrapChisel(
-		_config,
-		New(
-			_config.Interface.Device,
+func newChisel(cfg *config.Config, logger *slog.Logger) *chiselBackend {
+	return &chiselBackend{
+		server:    cfg.Chisel.Server,
+		username:  cfg.Chisel.Username,
+		password:  cfg.Chisel.Password,
+		proxy:     cfg.Chisel.Proxy,
+		ip:        cfg.Chisel.IP,
+		relayPort: cfg.RelayPort,
+		logger:    logger,
+		tunnel: newTunnel(
+			cfg.Interface.Device,
 			config.ProtoSocks,
-			"", "", "127.0.0.1", "",
-			_config.RelayPort,
+			"",
+			"",
+			"127.0.0.1",
+			"",
+			cfg.RelayPort,
 		),
-	), nil
+	}
 }
 
-func (c *chisel) Run() chan error {
-	errch := c.Tun.Run()
+func (c *chiselBackend) Host() string { return c.ip }
 
-	client, err := getChisel(
-		c.server,
-		c.username,
-		c.password,
-		c.proxy,
-		c.relayport,
-	)
+func (c *chiselBackend) Run(ctx context.Context) <-chan error {
+	errch := c.tunnel.start(ctx)
+
+	client, err := newChiselClient(c.server, c.username, c.password, c.proxy, c.relayPort)
 	if err != nil {
-		errch <- err
+		report(errch, fmt.Errorf("chisel: %w", err))
 		return errch
 	}
-	if err := client.Start(context.Background()); err != nil {
-		errch <- err
+	if err := client.Start(ctx); err != nil {
+		_ = client.Close()
+		report(errch, fmt.Errorf("start chisel: %w", err))
 		return errch
 	}
+	c.client = client
+
 	go func() {
-		if err := client.Wait(); err != nil {
-			errch <- err
-			return
+		if err := client.Wait(); err != nil && ctx.Err() == nil {
+			report(errch, fmt.Errorf("chisel: %w", err))
 		}
 	}()
-	time.Sleep(time.Second * 1)
+
+	readyCtx, cancel := context.WithTimeout(ctx, chiselReadyTimeout)
+	defer cancel()
+	if !client.Ready(readyCtx) && ctx.Err() == nil {
+		c.logger.Warn("chisel not ready", "timeout", chiselReadyTimeout)
+	}
 	return errch
 }
 
-func getChisel(server, username, password, proxy string, relayport int) (*client.Client, error) {
-	config := client.Config{
+func (c *chiselBackend) Stop() error {
+	var errs []error
+	if c.client != nil {
+		if err := c.client.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close chisel: %w", err))
+		}
+	}
+	if err := c.tunnel.Stop(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func newChiselClient(server, username, password, proxy string, relayPort int) (*chclient.Client, error) {
+	cfg := chclient.Config{
 		Server:        server,
 		Auth:          fmt.Sprintf("%s:%s", username, password),
-		KeepAlive:     25 * time.Second,
+		KeepAlive:     chiselKeepAlive,
 		MaxRetryCount: -1,
 		Headers:       http.Header{},
 		Proxy:         proxy,
-		TLS: client.TLSConfig{
+		TLS: chclient.TLSConfig{
+			// Chisel servers are commonly deployed with self-signed certificates.
 			SkipVerify: true,
 		},
-		Remotes: []string{fmt.Sprintf("127.0.0.1:%d:socks", relayport)},
+		Remotes: []string{fmt.Sprintf("127.0.0.1:%d:socks", relayPort)},
 	}
-	_client, err := client.NewClient(&config)
+	client, err := chclient.NewClient(&cfg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create chisel client: %w", err)
+		return nil, fmt.Errorf("create chisel client: %w", err)
 	}
-	// _client.Debug = true
-
-	return _client, nil
+	return client, nil
 }
