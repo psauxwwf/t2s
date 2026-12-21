@@ -34,7 +34,7 @@ and `task dnstt:push` (require Docker and the local `docker/dnstt/` compose file
 - `socks`: `socks5`, `ss` (all tun2socks AEAD and stream ciphers), `relay`, `http`
 - `ssh`
 - `chisel`: `http`, `ws`, `https`, and `wss` transports, both direct and through
-  an HTTP or SOCKS5 proxy
+  an HTTP or SOCKS5 proxy, with TCP and UDP probes
 - `dnstt`: `udp`, `dot`, and `doh` resolver transports
 - built-in DNS proxy: `/etc/resolv.conf` rendering, static records, and
   rule-based upstream resolvers (`udp`, `tcp`, `dot`/`tcp-tls`, `doh`) queried
@@ -213,6 +213,10 @@ ssh:
 
 `server` accepts `http://`, `https://`, `ws://`, or `wss://` (`ws`/`wss` are
 normalized to `http`/`https` for the chisel client).
+
+TCP and UDP are carried through a local `udpsocks` SOCKS5 listener. This requires
+Chisel 1.13+ on the server and `--socks5` enabled there. With an older server,
+TCP keeps working but UDP is unavailable.
 
 ```yaml
 proxy:

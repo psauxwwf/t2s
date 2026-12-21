@@ -36,7 +36,8 @@ Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent 
   stripped with `strip` and `objcopy --strip-unneeded`.
 - `task e2e` — depends on `build`, runs Docker end-to-end tests (`go test -tags e2e ./e2e`)
   for `socks` (`socks5`, all `ss` ciphers, `relay`, `http`), `ssh`, `chisel`
-  (`http`/`ws`/`https`/`wss`, direct and via proxy), `dnstt` (`udp`/`dot`/`doh`),
+  (`http`/`ws`/`https`/`wss`, direct and via proxy, TCP and UDP),
+  `dnstt` (`udp`/`dot`/`doh`),
   and the DNS proxy (UDP/TCP/DoT/DoH inbound; UDP/TCP/DoT/TCP-TLS/DoH upstreams).
 - `task release VERSION=v1.2.3` — build and publish a GitHub release.
 - `task dnstt:build`, `task dnstt:up`, `task dnstt:push` — DNSTT server Docker

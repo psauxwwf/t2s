@@ -108,8 +108,8 @@ func normalizeChiselServer(server string) string {
 	}
 }
 
-func newChiselClient(server, username, password, proxy string, relayPort int) (*chclient.Client, error) {
-	cfg := chclient.Config{
+func newChiselClientConfig(server, username, password, proxy string, relayPort int) chclient.Config {
+	return chclient.Config{
 		Server:        normalizeChiselServer(server),
 		Auth:          fmt.Sprintf("%s:%s", username, password),
 		KeepAlive:     chiselKeepAlive,
@@ -120,8 +120,14 @@ func newChiselClient(server, username, password, proxy string, relayPort int) (*
 			// Chisel servers are commonly deployed with self-signed certificates.
 			SkipVerify: true,
 		},
-		Remotes: []string{fmt.Sprintf("127.0.0.1:%d:socks", relayPort)},
+		// udpsocks exposes both TCP CONNECT and UDP ASSOCIATE on the same
+		// local port; older Chisel servers keep serving TCP and reject UDP.
+		Remotes: []string{fmt.Sprintf("127.0.0.1:%d:udpsocks", relayPort)},
 	}
+}
+
+func newChiselClient(server, username, password, proxy string, relayPort int) (*chclient.Client, error) {
+	cfg := newChiselClientConfig(server, username, password, proxy, relayPort)
 	client, err := chclient.NewClient(&cfg)
 	if err != nil {
 		return nil, fmt.Errorf("create chisel client: %w", err)

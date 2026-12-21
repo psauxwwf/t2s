@@ -340,12 +340,15 @@ func TestChiselBackend(t *testing.T) {
   password: pass
   proxy: ""`, tc.scheme, chiselClientIP)
 			cfg := writeConfig(t, baseConfig("  type: chisel", chiselClientIP+"/32 dev eth0", backend))
-			clientName := startClient(t, clientNet, cfg)
+			clientName := startClientWith(t, clientNet, cfg, nil,
+				e2e.dnsProbe+":/usr/local/bin/dnsprobe:ro")
 
+			logs := []string{clientName, chiselName, targetName}
 			waitTunnel(t, clientName,
 				fmt.Sprintf("http://%s:8080/", targetIP),
-				chiselTargetIP, e2e.containerWait,
-				clientName, chiselName, targetName)
+				chiselTargetIP, e2e.containerWait, logs...)
+			waitProbe(t, clientName, "203.0.113.55", 10*time.Second, logs,
+				"-proto", "udp", "-addr", targetIP+":5355", "-name", "udp.example")
 		})
 	}
 
@@ -387,12 +390,15 @@ func TestChiselBackend(t *testing.T) {
   proxy: %s://user:pass@%s:%d`,
 				chiselServerIP, tc.scheme, proxyClientIP, tc.port)
 			cfg := writeConfig(t, baseConfig("  type: chisel", proxyClientIP+"/32 dev eth0", backend))
-			clientName := startClient(t, clientNet, cfg)
+			clientName := startClientWith(t, clientNet, cfg, nil,
+				e2e.dnsProbe+":/usr/local/bin/dnsprobe:ro")
 
+			logs := []string{clientName, proxyName, chiselName, targetName}
 			waitTunnel(t, clientName,
 				fmt.Sprintf("http://%s:8080/", targetIP),
-				chiselTargetIP, e2e.containerWait,
-				clientName, proxyName, chiselName, targetName)
+				chiselTargetIP, e2e.containerWait, logs...)
+			waitProbe(t, clientName, "203.0.113.55", 10*time.Second, logs,
+				"-proto", "udp", "-addr", targetIP+":5355", "-name", "udp.example")
 		})
 	}
 }

@@ -99,6 +99,19 @@ func TestNormalizeChiselServer(t *testing.T) {
 	}
 }
 
+func TestChiselClientConfigUsesUDPSocks(t *testing.T) {
+	cfg := newChiselClientConfig("ws://1.2.3.4:8080", "user", "pass", "", 12345)
+	if cfg.Server != "http://1.2.3.4:8080" {
+		t.Errorf("Server = %q, want normalized ws URL", cfg.Server)
+	}
+	if cfg.Auth != "user:pass" {
+		t.Errorf("Auth = %q, want user:pass", cfg.Auth)
+	}
+	if len(cfg.Remotes) != 1 || cfg.Remotes[0] != "127.0.0.1:12345:udpsocks" {
+		t.Errorf("Remotes = %v, want [127.0.0.1:12345:udpsocks]", cfg.Remotes)
+	}
+}
+
 func TestSSHBackendOpts(t *testing.T) {
 	cfg := &config.Config{
 		Interface: config.Interface{Device: "tun0"},
