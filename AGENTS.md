@@ -3,7 +3,7 @@
 ## Project
 
 `t2s` routes Linux host traffic through a tun device managed by tun2socks.
-Backends: SOCKS/Shadowsocks/GOST relay, SSH, chisel, and DNSTT. It also runs an
+Backends: SOCKS/Shadowsocks/GOST relay/HTTP proxy, SSH, chisel, and DNSTT. It also runs an
 optional local DNS proxy with rule-based upstream resolvers, static records, and
 systemd-resolved integration.
 
@@ -20,6 +20,8 @@ systemd-resolved integration.
 - `pkg/net/` — network helpers (`GetDomain`, `ResolveHost`, `ToIP`, `RandomPort`).
 - `pkg/fs/` — file helpers (`CopyFile`).
 - `pkg/shell/` — external command runner with combined output in errors.
+- `e2e/` — Docker end-to-end tests for all backends/protocols (build tag `e2e`;
+  client Dockerfile and helper servers/probes under `e2e/testdata/`).
 
 Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent of
 `internal/*` and `cmd/*`.
@@ -31,6 +33,10 @@ Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent 
 - `task check` — `go vet`, `go fmt`, `go fix`.
 - `task test` — depends on `check`, runs `go test ./...` and `go test -race ./...`.
 - `task build` — static Linux amd64 build into `bin/t2s` with `VERSION_LDFLAGS`.
+- `task e2e` — depends on `build`, runs Docker end-to-end tests (`go test -tags e2e ./e2e`)
+  for `socks` (`socks5`, all `ss` ciphers, `relay`, `http`), `ssh`, `chisel`
+  (`http`/`ws`/`https`/`wss`, direct and via proxy), `dnstt` (`udp`/`dot`/`doh`),
+  and the DNS proxy (UDP/TCP/DoT/DoH inbound; UDP/TCP/DoT/TCP-TLS/DoH upstreams).
 - `task release VERSION=v1.2.3` — build and publish a GitHub release.
 - `task dnstt:build`, `task dnstt:up`, `task dnstt:push` — DNSTT server Docker
   image tasks (require Docker and the local `docker/dnstt/` compose files).

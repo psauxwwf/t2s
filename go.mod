@@ -10,6 +10,7 @@ require (
 	github.com/xjasonlyu/tun2socks/v2 v2.7.0
 	github.com/xtaci/kcp-go/v5 v5.7.12
 	github.com/xtaci/smux v1.5.63
+	golang.org/x/crypto v0.62.0
 	gopkg.in/yaml.v3 v3.0.1
 	www.bamsoftware.com/git/dnstt.git v1.20260501.0
 )
@@ -63,7 +64,6 @@ require (
 	go.uber.org/atomic v1.12.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
-	golang.org/x/crypto v0.62.0 // indirect
 	golang.org/x/exp v0.0.0-20261218190411-d2ce13eaf1d9 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect

@@ -33,17 +33,18 @@ const (
 	ProtoSocks = "socks5"
 	ProtoSS    = "ss"
 	ProtoRelay = "relay"
+	ProtoHTTP  = "http"
 )
 
 var (
 	// ErrProtoContains is returned when socks.proto is not a supported protocol.
-	ErrProtoContains = errors.New("socks proto must be one of socks5/ss/relay")
+	ErrProtoContains = errors.New("socks proto must be one of socks5/ss/relay/http")
 	// ErrNotExists is returned when the config file does not exist.
 	ErrNotExists = fmt.Errorf("config not found: %w", os.ErrNotExist)
 )
 
 func protoContains(proto string) bool {
-	return slices.Contains([]string{ProtoSocks, ProtoSS, ProtoRelay}, proto)
+	return slices.Contains([]string{ProtoSocks, ProtoSS, ProtoRelay, ProtoHTTP}, proto)
 }
 
 // Proxy selects the tunnel backend.

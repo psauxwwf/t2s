@@ -4,7 +4,7 @@ Route host traffic through tun2socks with pluggable backends.
 
 Supported backends:
 
-- `socks` (`socks5`, `ss`, `relay`)
+- `socks` (`socks5`, `ss`, `relay`, `http`; `http` is TCP-only CONNECT)
 - `ssh`
 - `chisel`
 - `dnstt`
@@ -19,12 +19,34 @@ Requires Go 1.27 or newer.
 task build                  # static Linux amd64 binary in bin/t2s
 task check                  # go vet, go fmt, go fix
 task test                   # check + go test ./... + go test -race ./...
+task e2e                    # build + Docker end-to-end tests
 task release VERSION=v1.2.3 # build and publish a GitHub release
 ```
 
 `bin/t2s --version` reports the version and commit injected by `task build`.
 DNSTT server image tasks are also available: `task dnstt:build`, `task dnstt:up`,
 and `task dnstt:push` (require Docker and the local `docker/dnstt/` compose files).
+
+## E2E tests
+
+`task e2e` runs Docker end-to-end tests for every proxy backend and protocol:
+
+- `socks`: `socks5`, `ss` (all tun2socks AEAD and stream ciphers), `relay`, `http`
+- `ssh`
+- `chisel`: `http`, `ws`, `https`, and `wss` transports, both direct and through
+  an HTTP or SOCKS5 proxy
+- `dnstt`: `udp`, `dot`, and `doh` resolver transports
+- built-in DNS proxy: `/etc/resolv.conf` rendering, static records, and
+  rule-based upstream resolvers (`udp`, `tcp`, `dot`/`tcp-tls`, `doh`) queried
+  over its UDP, TCP, DoT, and DoH listeners
+
+Each test starts proxy/server containers in Docker, runs `t2s` in a privileged
+(`NET_ADMIN` + `/dev/net/tun`) client container, sends traffic through the tun
+device to a separate target network, and checks that the target sees the proxy
+server's IP rather than the client's. Requires Docker with network access to
+pull test images and a prebuilt `bin/t2s` (handled by `task e2e`). The test
+files are guarded by the `e2e` build tag, so the regular `task test` remains
+Docker-free.
 
 ## Commands
 
@@ -122,6 +144,11 @@ dns:
 
 ### Shadowsocks (`proto: ss`)
 
+The method goes in `username` (lowercase or `AEAD_*` aliases). tun2socks
+supports AEAD (`aes-128-gcm`, `aes-192-gcm`, `aes-256-gcm`,
+`chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`) and stream (`rc4-md5`,
+`aes-*-ctr`, `aes-*-cfb`, `chacha20-ietf`, `xchacha20`, `dummy`) methods.
+
 ```yaml
 proxy:
   type: socks
@@ -131,6 +158,23 @@ socks:
   password: password
   host: 1.3.3.7
   port: 1080
+  args: ""
+```
+
+### HTTP proxy (`proto: http`)
+
+HTTP proxy uses the standard `CONNECT` method and supports TCP traffic only
+(UDP is not supported by tun2socks' HTTP proxy client).
+
+```yaml
+proxy:
+  type: socks
+socks:
+  proto: http
+  username: username
+  password: password
+  host: 1.3.3.7
+  port: 8080
   args: ""
 ```
 
@@ -163,6 +207,9 @@ ssh:
 ```
 
 ### Chisel
+
+`server` accepts `http://`, `https://`, `ws://`, or `wss://` (`ws`/`wss` are
+normalized to `http`/`https` for the chisel client).
 
 ```yaml
 proxy:

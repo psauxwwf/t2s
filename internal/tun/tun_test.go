@@ -33,6 +33,7 @@ func TestProxyURL(t *testing.T) {
 		want                    string
 	}{
 		{"socks", "socks5", "", "", "127.0.0.1", "", 1080, "socks5://127.0.0.1:1080"},
+		{"http", "http", "u", "p", "127.0.0.1", "", 8080, "http://u:p@127.0.0.1:8080"},
 		{"with auth", "socks5", "u", "p", "1.3.3.7", "nodelay=true", 1080, "socks5://u:p@1.3.3.7:1080/nodelay=true"},
 		{"proto only auth fields", "ss", "u", "", "1.3.3.7", "", 1080, "ss://1.3.3.7:1080"},
 	}
@@ -48,6 +49,22 @@ func TestProxyURL(t *testing.T) {
 func TestNewValidatesProxyType(t *testing.T) {
 	if _, err := New(&config.Config{Proxy: config.Proxy{Type: "unknown"}}, testLogger()); err == nil {
 		t.Fatal("New() error = nil, want unsupported proxy error")
+	}
+}
+
+func TestNormalizeChiselServer(t *testing.T) {
+	tests := map[string]string{
+		"http://1.2.3.4:8080": "http://1.2.3.4:8080",
+		"https://h:8080":      "https://h:8080",
+		"ws://1.2.3.4:8080":   "http://1.2.3.4:8080",
+		"wss://h:8080":        "https://h:8080",
+		"WSS://h:8080/path":   "https://h:8080/path",
+		"1.2.3.4:8080":        "1.2.3.4:8080",
+	}
+	for input, want := range tests {
+		if got := normalizeChiselServer(input); got != want {
+			t.Errorf("normalizeChiselServer(%q) = %q, want %q", input, got, want)
+		}
 	}
 }
 

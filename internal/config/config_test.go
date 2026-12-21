@@ -89,6 +89,17 @@ func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
 	}
 }
 
+func TestNewAcceptsSupportedSocksProtos(t *testing.T) {
+	for _, proto := range []string{ProtoSocks, ProtoSS, ProtoRelay, ProtoHTTP} {
+		t.Run(proto, func(t *testing.T) {
+			path := writeConfig(t, "proxy:\n  type: socks\nsocks:\n  proto: "+proto+"\n")
+			if _, err := New(path); err != nil {
+				t.Fatalf("New() error = %v for proto %q", err, proto)
+			}
+		})
+	}
+}
+
 func TestNewValidatesSocksProtoOnlyForSocksProxy(t *testing.T) {
 	sshPath := writeConfig(t, `proxy:
   type: ssh

@@ -25,10 +25,11 @@ interface:
   sleep: 0
 
 socks:
-  # Протокол прокси tun2socks: socks5 | ss (Shadowsocks) | relay (GOST relay).
+  # Протокол прокси tun2socks: socks5 | ss (Shadowsocks) | relay (GOST relay) | http (CONNECT, только TCP).
   proto: socks5
-  # Логин и пароль (для socks5/relay); если оба пустые — без авторизации.
-  # Для ss в username обычно указывается метод шифрования, например AEAD_CHACHA20_POLY1305.
+  # Логин и пароль (для socks5/relay/http); если оба пустые — без авторизации.
+  # Для ss в username указывается метод шифрования, например AEAD_CHACHA20_POLY1305
+  # или chacha20-ietf-poly1305 (AEAD и stream-методы tun2socks).
   username: username
   password: password
   # Адрес и порт прокси-сервера.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	chclient "github.com/jpillora/chisel/client"
@@ -95,9 +96,21 @@ func (c *chiselBackend) Stop() error {
 	return errors.Join(errs...)
 }
 
+func normalizeChiselServer(server string) string {
+	lower := strings.ToLower(server)
+	switch {
+	case strings.HasPrefix(lower, "ws://"):
+		return "http://" + server[len("ws://"):]
+	case strings.HasPrefix(lower, "wss://"):
+		return "https://" + server[len("wss://"):]
+	default:
+		return server
+	}
+}
+
 func newChiselClient(server, username, password, proxy string, relayPort int) (*chclient.Client, error) {
 	cfg := chclient.Config{
-		Server:        server,
+		Server:        normalizeChiselServer(server),
 		Auth:          fmt.Sprintf("%s:%s", username, password),
 		KeepAlive:     chiselKeepAlive,
 		MaxRetryCount: -1,
