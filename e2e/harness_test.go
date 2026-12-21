@@ -326,7 +326,7 @@ func startClientWith(t *testing.T, network, configPath string, extraOpts []strin
 		opts = append(opts, "-v", mount)
 	}
 	startContainer(t, name, clientImage, network, opts,
-		"t2s", "run", "--config", "/etc/t2s/config.yaml", "--level", "debug")
+		"t2s", "serve", "--config", "/etc/t2s/config.yaml", "--level", "debug")
 	return name
 }
 

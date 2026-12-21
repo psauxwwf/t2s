@@ -50,10 +50,10 @@ Docker-free.
 
 ## Commands
 
-Run app (default action):
+Serve app (default action):
 
 ```bash
-sudo t2s run
+sudo t2s serve
 # same as
 sudo t2s
 ```
@@ -64,10 +64,10 @@ Generate default config:
 t2s save
 ```
 
-Repair resolver state:
+Fix resolver state:
 
 ```bash
-sudo t2s repair
+sudo t2s fix
 ```
 
 Default config path: `~/.config/t2s/config.yaml`.
@@ -93,12 +93,12 @@ Global flags:
 - `--version` print version and commit
 - `--help` show command help
 
-Run-only flag:
+Serve-only flag:
 
-- `t2s run --timeout <sec>` stop after timeout (`0` means no timeout)
+- `t2s serve --timeout <sec>` stop after timeout (`0` means no timeout)
 
-`t2s run` and `t2s repair` require root privileges. The default action with no
-subcommand is `run`.
+`t2s serve` and `t2s fix` require root privileges. The default action with no
+subcommand is `serve`.
 
 ## Config examples
 

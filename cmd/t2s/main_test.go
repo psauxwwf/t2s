@@ -37,7 +37,7 @@ func TestHelpListsCommandsAndFlags(t *testing.T) {
 		t.Fatalf("Execute(--help) error = %v", err)
 	}
 	for _, want := range []string{
-		"run", "save", "service", "repair",
+		"serve", "save", "service", "fix",
 		"--config", "--level", "--log-file", "--version",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -46,13 +46,13 @@ func TestHelpListsCommandsAndFlags(t *testing.T) {
 	}
 }
 
-func TestRunHelpListsTimeout(t *testing.T) {
-	stdout, _, err := executeCLI(t, "run", "--help")
+func TestServeHelpListsTimeout(t *testing.T) {
+	stdout, _, err := executeCLI(t, "serve", "--help")
 	if err != nil {
-		t.Fatalf("Execute(run --help) error = %v", err)
+		t.Fatalf("Execute(serve --help) error = %v", err)
 	}
 	if !strings.Contains(stdout, "--timeout") {
-		t.Fatalf("run help is missing --timeout:\n%s", stdout)
+		t.Fatalf("serve help is missing --timeout:\n%s", stdout)
 	}
 }
 
@@ -70,7 +70,7 @@ func TestUnknownFlagAndExtraArgs(t *testing.T) {
 	if _, _, err := executeCLI(t, "--unknown"); err == nil {
 		t.Fatal("unknown global flag: error = nil, want error")
 	}
-	if _, _, err := executeCLI(t, "run", "extra"); err == nil {
+	if _, _, err := executeCLI(t, "serve", "extra"); err == nil {
 		t.Fatal("extra argument: error = nil, want error")
 	}
 	if _, _, err := executeCLI(t, "save", "extra"); err == nil {
@@ -115,9 +115,9 @@ func TestSaveCreatesConfig(t *testing.T) {
 
 func TestMissingConfigExitCode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "missing.yaml")
-	_, _, err := executeCLI(t, "run", "--config", path)
+	_, _, err := executeCLI(t, "serve", "--config", path)
 	if err == nil {
-		t.Fatal("run with missing config error = nil, want error")
+		t.Fatal("serve with missing config error = nil, want error")
 	}
 	var exitErr *exitError
 	if !errors.As(err, &exitErr) {
@@ -140,12 +140,12 @@ func TestWithExitCodePreservesExistingCode(t *testing.T) {
 	}
 }
 
-func TestRunTunnelCanceledContext(t *testing.T) {
+func TestServeTunnelCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := runTunnel(ctx, &options{level: "info"}, 0, true, io.Discard)
+	err := serveTunnel(ctx, &options{level: "info"}, 0, true, io.Discard)
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("runTunnel(canceled ctx) error = %v, want context.Canceled", err)
+		t.Fatalf("serveTunnel(canceled ctx) error = %v, want context.Canceled", err)
 	}
 }
 

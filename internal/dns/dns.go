@@ -631,8 +631,8 @@ func isServerNotStarted(err error) bool {
 	return strings.Contains(err.Error(), "server not started")
 }
 
-// Repair restores /etc/resolv.conf to the systemd-resolved stub and reverts
+// Fix restores /etc/resolv.conf to the systemd-resolved stub and reverts
 // per-interface DNS settings.
-func (d *DNS) Repair() error {
-	return d.manager.Repair()
+func (d *DNS) Fix() error {
+	return d.manager.Fix()
 }

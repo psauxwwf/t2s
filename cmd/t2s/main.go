@@ -39,8 +39,8 @@ After=systemd-resolved.service network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/local/bin/t2s repair
-ExecStart=/usr/local/bin/t2s run
+ExecStartPre=/usr/local/bin/t2s fix
+ExecStart=/usr/local/bin/t2s serve
 Restart=no
 RestartForceExitStatus=4
 RestartSec=3
@@ -154,7 +154,7 @@ func rootCmd() *cobra.Command {
 	opts := &options{}
 
 	runE := func(cmd *cobra.Command, _ []string) error {
-		return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, 0, false, cmd.ErrOrStderr()))
+		return withExitCode(fatalCode, serveTunnel(cmd.Context(), opts, 0, false, cmd.ErrOrStderr()))
 	}
 
 	root := &cobra.Command{
@@ -177,20 +177,20 @@ DNS features:
   - systemd-resolved integration / recovery
 
 Command model:
-  - run    start tunnel and routing (default when no subcommand)
+  - serve  start tunnel and routing (default when no subcommand)
   - save   write default config file and exit
   - service system integration (install/uninstall systemd unit)
-  - repair repair resolver state (/etc/resolv.conf + resolvectl)
+  - fix    restore resolver state (/etc/resolv.conf + resolvectl)
 
 Privileges:
-  - run/repair/service require root (superuser)
+  - serve/fix/service require root (superuser)
 
 Global flags:
   --config <path>   path to config yaml
   --log-file <path> write JSON logs to file (optional)
   --level <level>   log level (debug, info, warn, error)
 
-Run flags:
+Serve flags:
   --timeout <sec>   stop after timeout seconds (0 = no timeout)
 
 Default config path:
@@ -208,18 +208,18 @@ Modes and specifics:
   - tor: use local tor socks port; exclude tor bridge/public IPs to avoid loops.
 
 Operational notes:
-  - run/repair/service require superuser privileges.
+  - serve/fix/service require superuser privileges.
   - when running over SSH, add current SSH peer IP to interface.exclude.
   - use resolver rules + custom records for DNS leak control.
 `,
 		Example: `  # Generate default config
   t2s save --config /etc/t2s/config.yaml
 
-  # Start tunnel (same as: t2s run)
+  # Start tunnel (same as: t2s serve)
   t2s --config /etc/t2s/config.yaml
 
   # Start and auto-exit after 10 minutes
-  t2s run --config /etc/t2s/config.yaml --timeout 600
+  t2s serve --config /etc/t2s/config.yaml --timeout 600
 
   # Install systemd unit + binary copy
   t2s service install
@@ -227,8 +227,8 @@ Operational notes:
   # Uninstall systemd unit
   t2s service uninstall
 
-  # Repair DNS/resolver state
-  t2s repair --config /etc/t2s/config.yaml
+  # Fix DNS/resolver state
+  t2s fix --config /etc/t2s/config.yaml
 
   # See detailed config variants in README.md`,
 		Args:          cobra.NoArgs,
@@ -247,39 +247,39 @@ Operational notes:
 	root.PersistentFlags().StringVar(&opts.logFile, "log-file", "", "path to JSON log file (optional)")
 	root.PersistentFlags().StringVar(&opts.level, "level", "info", "log level (debug, info, warn, error)")
 
-	runCmd := &cobra.Command{
-		Use:   "run",
+	serveCmd := &cobra.Command{
+		Use:   "serve",
 		Short: "Start tunnel routing",
-		Long: `Run initializes DNS manager, starts the selected proxy backend,
+		Long: `Serve initializes DNS manager, starts the selected proxy backend,
 configures routes, then switches default route to the tun device.
 
 This is the default action when t2s is called without a subcommand.`,
-		Example: `  t2s run --config /etc/t2s/config.yaml
+		Example: `  t2s serve --config /etc/t2s/config.yaml
   t2s --config /etc/t2s/config.yaml
-  t2s run --config /etc/t2s/config.yaml --timeout 300`,
+  t2s serve --config /etc/t2s/config.yaml --timeout 300`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			timeoutSec, err := cmd.Flags().GetInt("timeout")
 			if err != nil {
 				return newExitError(initCode, err)
 			}
-			return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, time.Duration(timeoutSec)*time.Second, false, cmd.ErrOrStderr()))
+			return withExitCode(fatalCode, serveTunnel(cmd.Context(), opts, time.Duration(timeoutSec)*time.Second, false, cmd.ErrOrStderr()))
 		},
 	}
-	var runTimeout int
-	runCmd.Flags().IntVar(&runTimeout, "timeout", 0, "timeout before exit")
-	root.AddCommand(runCmd)
+	var serveTimeout int
+	serveCmd.Flags().IntVar(&serveTimeout, "timeout", 0, "timeout before exit")
+	root.AddCommand(serveCmd)
 
 	root.AddCommand(&cobra.Command{
-		Use:   "repair",
-		Short: "Repair DNS resolver state",
-		Long: `Repair fixes resolver state used by systemd-resolved and is helpful
+		Use:   "fix",
+		Short: "Fix DNS resolver state",
+		Long: `Fix restores resolver state used by systemd-resolved and is helpful
 when /etc/resolv.conf symlink or interface DNS state is broken.`,
-		Example: `  t2s repair
-  t2s repair --config /etc/t2s/config.yaml`,
+		Example: `  t2s fix
+  t2s fix --config /etc/t2s/config.yaml`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return withExitCode(fatalCode, runTunnel(cmd.Context(), opts, 0, true, cmd.ErrOrStderr()))
+			return withExitCode(fatalCode, serveTunnel(cmd.Context(), opts, 0, true, cmd.ErrOrStderr()))
 		},
 	})
 
@@ -347,13 +347,13 @@ Requires superuser privileges.`,
 	return root
 }
 
-func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair bool, stderr io.Writer) (err error) {
+func serveTunnel(ctx context.Context, opts *options, timeout time.Duration, fix bool, stderr io.Writer) (err error) {
 	if err := ctx.Err(); err != nil {
 		return newExitError(fatalCode, err)
 	}
-	action := "run"
-	if repair {
-		action = "repair"
+	action := "serve"
+	if fix {
+		action = "fix"
 	}
 
 	logger, closeLog, err := opts.newLogger(stderr)
@@ -380,11 +380,11 @@ func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair
 		return newExitError(initCode, fmt.Errorf("create dns: %w", err))
 	}
 
-	if repair {
-		if err := dnsSvc.Repair(); err != nil {
-			return newExitError(fatalCode, fmt.Errorf("repair dns: %w", err))
+	if fix {
+		if err := dnsSvc.Fix(); err != nil {
+			return newExitError(fatalCode, fmt.Errorf("fix dns: %w", err))
 		}
-		logger.Info("dns repair complete")
+		logger.Info("dns fix complete")
 		return nil
 	}
 
@@ -395,7 +395,7 @@ func runTunnel(ctx context.Context, opts *options, timeout time.Duration, repair
 		return newExitError(initCode, fmt.Errorf("init tunnel: %w", err))
 	}
 	if err := tunnel.Run(ctx, timeout); err != nil {
-		return newExitError(fatalCode, fmt.Errorf("run tunnel: %w", err))
+		return newExitError(fatalCode, fmt.Errorf("serve tunnel: %w", err))
 	}
 	return nil
 }

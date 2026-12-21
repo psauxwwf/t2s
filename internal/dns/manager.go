@@ -141,7 +141,7 @@ func (m *manager) Revert() error {
 	return errors.Join(errs...)
 }
 
-func (m *manager) Repair() error {
+func (m *manager) Fix() error {
 	var errs []error
 	if err := os.RemoveAll(m.resolvPath); err != nil {
 		errs = append(errs, fmt.Errorf("unlink %s: %w", m.resolvPath, err))
