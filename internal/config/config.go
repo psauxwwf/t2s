@@ -106,13 +106,41 @@ type DNS struct {
 	Resolvectl bool              `yaml:"resolvectl"`
 	Resolvers  []Resolver        `yaml:"resolvers"`
 	Records    map[string]string `yaml:"records"`
+	TLS        DNSTLS            `yaml:"tls"`
+	DoT        DNSDoT            `yaml:"dot"`
+	DoH        DNSDoH            `yaml:"doh"`
+}
+
+// DNSTLS configures the certificate shared by the DoT and DoH listeners.
+type DNSTLS struct {
+	Cert string `yaml:"cert"`
+	Key  string `yaml:"key"`
+}
+
+// DNSDoT configures the local DNS-over-TLS listener.
+type DNSDoT struct {
+	Enable bool   `yaml:"enable"`
+	Listen string `yaml:"listen"`
+	Port   int    `yaml:"port"`
+}
+
+// DNSDoH configures the local DNS-over-HTTPS listener.
+type DNSDoH struct {
+	Enable bool   `yaml:"enable"`
+	Listen string `yaml:"listen"`
+	Port   int    `yaml:"port"`
+	Path   string `yaml:"path"`
 }
 
 // Resolver is a single upstream DNS resolver with an optional domain rule.
+// Proto is one of udp, tcp, tcp-tls (alias for dot), dot, or doh. Path is the
+// DoH endpoint path and SNI optionally overrides the TLS server name.
 type Resolver struct {
 	IP    string         `yaml:"ip"`
 	Proto string         `yaml:"proto"`
 	Port  int            `yaml:"port"`
+	Path  string         `yaml:"path"`
+	SNI   string         `yaml:"sni"`
 	Rule  string         `yaml:"rule"`
 	Re    *regexp.Regexp `yaml:"-"`
 }
@@ -189,6 +217,21 @@ func defaultConfig() Config {
 			},
 			Records: map[string]string{
 				"test.lan": "10.10.10.10",
+			},
+			TLS: DNSTLS{
+				Cert: "/etc/t2s/tls/dns.crt",
+				Key:  "/etc/t2s/tls/dns.key",
+			},
+			DoT: DNSDoT{
+				Enable: false,
+				Listen: "127.1.1.53",
+				Port:   853,
+			},
+			DoH: DNSDoH{
+				Enable: false,
+				Listen: "127.1.1.53",
+				Port:   443,
+				Path:   "/dns-query",
 			},
 		},
 	}
@@ -279,12 +322,38 @@ func applyDefaults(cfg *Config) {
 	if cfg.DNS.Records == nil {
 		cfg.DNS.Records = map[string]string{}
 	}
+	if cfg.DNS.DoT.Listen == "" {
+		cfg.DNS.DoT.Listen = cfg.DNS.Listen
+	}
+	if cfg.DNS.DoT.Port == 0 {
+		cfg.DNS.DoT.Port = 853
+	}
+	if cfg.DNS.DoH.Listen == "" {
+		cfg.DNS.DoH.Listen = cfg.DNS.Listen
+	}
+	if cfg.DNS.DoH.Port == 0 {
+		cfg.DNS.DoH.Port = 443
+	}
+	if cfg.DNS.DoH.Path == "" {
+		cfg.DNS.DoH.Path = "/dns-query"
+	}
 	for i := range cfg.DNS.Resolvers {
-		if cfg.DNS.Resolvers[i].Proto == "" {
-			cfg.DNS.Resolvers[i].Proto = "udp"
+		r := &cfg.DNS.Resolvers[i]
+		if r.Proto == "" {
+			r.Proto = "udp"
 		}
-		if cfg.DNS.Resolvers[i].Port == 0 {
-			cfg.DNS.Resolvers[i].Port = 53
+		if r.Port == 0 {
+			switch r.Proto {
+			case "dot", "tcp-tls":
+				r.Port = 853
+			case "doh":
+				r.Port = 443
+			default:
+				r.Port = 53
+			}
+		}
+		if r.Proto == "doh" && r.Path == "" {
+			r.Path = "/dns-query"
 		}
 	}
 }
@@ -314,18 +383,52 @@ func (cfg *Config) check() error {
 			return fmt.Errorf("dns.resolvers[%d].ip is required", i)
 		}
 		switch resolver.Proto {
-		case "udp", "tcp", "tcp-tls":
+		case "udp", "tcp", "tcp-tls", "dot", "doh":
 		default:
 			return fmt.Errorf("dns.resolvers[%d].proto: unsupported %q", i, resolver.Proto)
 		}
 		if resolver.Port <= 0 || resolver.Port > 65535 {
 			return fmt.Errorf("dns.resolvers[%d].port: invalid %d", i, resolver.Port)
 		}
+		if resolver.Proto == "doh" && (!strings.HasPrefix(resolver.Path, "/") || strings.ContainsAny(resolver.Path, "?#")) {
+			return fmt.Errorf("dns.resolvers[%d].path %q must start with / and contain no query or fragment", i, resolver.Path)
+		}
 	}
 
 	for domain, ip := range cfg.DNS.Records {
 		if net.ParseIP(ip) == nil || net.ParseIP(ip).To4() == nil {
 			return fmt.Errorf("dns.records[%q]: %q is not a valid IPv4 address", domain, ip)
+		}
+	}
+
+	if (cfg.DNS.TLS.Cert == "") != (cfg.DNS.TLS.Key == "") {
+		return errors.New("dns.tls.cert and dns.tls.key must be set together")
+	}
+	if cfg.DNS.DoT.Enable || cfg.DNS.DoH.Enable {
+		if !cfg.DNS.Enable {
+			return errors.New("dns.enable is required when dns.dot or dns.doh is enabled")
+		}
+		if cfg.DNS.TLS.Cert == "" || cfg.DNS.TLS.Key == "" {
+			return errors.New("dns.tls.cert and dns.tls.key are required when dns.dot or dns.doh is enabled")
+		}
+	}
+	if cfg.DNS.DoT.Enable {
+		if cfg.DNS.DoT.Listen == "" {
+			return errors.New("dns.dot.listen is required when dns.dot.enable is true")
+		}
+		if cfg.DNS.DoT.Port <= 0 || cfg.DNS.DoT.Port > 65535 {
+			return fmt.Errorf("dns.dot.port: invalid %d", cfg.DNS.DoT.Port)
+		}
+	}
+	if cfg.DNS.DoH.Enable {
+		if cfg.DNS.DoH.Listen == "" {
+			return errors.New("dns.doh.listen is required when dns.doh.enable is true")
+		}
+		if cfg.DNS.DoH.Port <= 0 || cfg.DNS.DoH.Port > 65535 {
+			return fmt.Errorf("dns.doh.port: invalid %d", cfg.DNS.DoH.Port)
+		}
+		if !strings.HasPrefix(cfg.DNS.DoH.Path, "/") || strings.ContainsAny(cfg.DNS.DoH.Path, "?#") {
+			return fmt.Errorf("dns.doh.path %q must start with / and contain no query or fragment", cfg.DNS.DoH.Path)
 		}
 	}
 	return nil

@@ -1,62 +1,150 @@
 proxy:
+  # Активный backend: socks | ssh | chisel | dnstt.
+  # Используется только секция выбранного типа, остальные игнорируются.
   type: socks
+
 interface:
+  # Имя tun-интерфейса, который создаёт tun2socks (например tun0).
   device: tun0
+  # IP/CIDR, которые идут мимо туннеля через текущий default gateway/интерфейс.
+  # Можно указать один IP (1.3.3.8) или подсеть (10.0.0.0/8); список может быть пустым.
   exclude:
     - 10.0.0.0/8
     - 172.16.0.0/12
     - 192.168.0.0/16
+  # Произвольные аргументы для `ip ro add|del <route>` (полная строка, разбивается по пробелам).
+  # Примеры: "1.3.3.10/32 via 192.168.0.1 dev wlp3s0", "192.168.0.0/16 dev eth0".
+  # Если список НЕ пустой, автоматический bypass-маршрут для хоста backend не добавляется.
   custom_routes:
     - 1.3.3.10/32 via 192.168.0.1 dev wlp3s0
     - 1.3.3.11/32 via 192.168.0.1 dev wlp3s0
+  # Метрика маршрута по умолчанию через tun (по умолчанию 512).
+  # Существующий default route поднимается на metric*2 на время работы.
   metric: 512
+  # Задержка в секундах перед переключением default route на tun (0 — без задержки).
   sleep: 0
+
 socks:
+  # Протокол прокси tun2socks: socks5 | ss (Shadowsocks) | relay (GOST relay).
   proto: socks5
+  # Логин и пароль (для socks5/relay); если оба пустые — без авторизации.
+  # Для ss в username обычно указывается метод шифрования, например AEAD_CHACHA20_POLY1305.
   username: username
   password: password
+  # Адрес и порт прокси-сервера.
   host: 1.3.3.7
   port: 1080
+  # Дополнительные параметры tun2socks proxy URL (часть после "/").
+  # Примеры: "nodelay=true", "nodelay=true&tfo=true"; пустая строка — без параметров.
   args: nodelay=true
+
 ssh:
+  # SSH-бэкенд: поднимает локальный SOCKS5 через `ssh -D <random_port>`.
   username: user
   host: ssh.host.com
+  # Порт SSH (по умолчанию 22); если 22, флаг -p не добавляется.
   port: 22
+  # Дополнительные аргументы ssh (список), например -o / ProxyCommand / -i <key>.
+  # t2s сам добавляет ExitOnForwardFailure=yes, ConnectTimeout=10, -N, -D.
   args:
     - -o
     - ProxyCommand=cloudflared access ssh --hostname %h
+
 chisel:
+  # Адрес chisel-сервера: http(s)://host[:port] или ws(s)://host[:port].
   server: https://chisel.domain.xyz
+  # Аутентификация chisel (username:password), если не нужна — пустые строки.
   username: username
   password: password
+  # Необязательный upstream-прокси для подключения к chisel:
+  # "" (напрямую) | socks5://user:pass@host:port | socks5h://... | http://...
   proxy: socks5h://proxy_username:proxy_password@1.3.3.7:1080
+
 dnstt:
+  # Транспорт до DNSTT-сервера:
+  #   udp://IP[:port]        (порт по умолчанию 53)
+  #   dot://IP[:port]        (DoT, порт по умолчанию 853)
+  #   https://host/path      (DoH, например https://dns.google/dns-query)
+  #   IP[:port] или IP       (без схемы = UDP:53)
+  # Для DoT/DoH можно использовать публичный резолвер, который поддерживает нужный протокол.
   resolver: udp://8.8.8.8:53
   # resolver: dot://8.8.8.8:853
   # resolver: https://dns.google/dns-query
   # resolver: udp://77.88.8.8:53
   # resolver: dot://77.88.8.8:853
   # resolver: https://common.dot.dns.yandex.net/dns-query
+  # Публичный ключ DNSTT-сервера в hex.
   pubkey: key
+  # Домен туннеля (например t.domain.xyz).
   domain: t.domain.xyz
+  # Учётные данные локального SOCKS5, который поднимает t2s поверх DNSTT.
   username: username
   password: password
+
 dns:
+  # Включает встроенный DNS-прокси и настройку системного резолвера.
+  # Если false, слушатели DNS не запускаются и resolvers/listen не обязательны.
   enable: true
+  # IP, на котором слушает встроенный DNS (UDP/TCP порт 53).
+  # Обычно 127.1.1.53, чтобы не конфликтовать с systemd-resolved на 127.0.0.53.
   listen: 127.1.1.53
+  # Домены поиска для /etc/resolv.conf (search) и `resolvectl domain`; список может быть пустым.
   search:
     - domain.com
     - example.com
+  # true — t2s перезаписывает /etc/resolv.conf (исходный файл/симлинк восстанавливается при остановке).
   render: true
+  # true — t2s задаёт DNS через `resolvectl dns <iface>` для всех найденных интерфейсов
+  # и перезапускает systemd-resolved при остановке. Требует systemd-resolved.
   resolvectl: true
+  # Список upstream-резолверов. Перебираются по порядку; правило rule — регулярное
+  # выражение Go, проверяемое по имени запроса без завершающей точки.
   resolvers:
     - ip: 1.1.1.1
+      # Протокол upstream: udp | tcp | tcp-tls (алиас dot) | dot | doh.
+      # Для dot/tcp-tls порт по умолчанию 853, для doh — 443, для udp/tcp — 53.
       proto: tcp
       port: 53
+      # path: /dns-query          # только для proto: doh (по умолчанию /dns-query)
+      # sni: cloudflare-dns.com   # необязательный TLS ServerName; для DoH также HTTP Host
+      # ip для dot/doh лучше указывать IP, чтобы не было циклической зависимости от DNS.
+      # Пример DoT:  ip: 1.1.1.1  proto: dot  port: 853  sni: cloudflare-dns.com
+      # Пример DoH:  ip: 8.8.8.8  proto: doh  port: 443  path: /dns-query  sni: dns.google
+      # ".*" — все домены; можно ограничить, например: .*github\.com
       rule: .*
     - ip: 10.10.10.10
       proto: udp
       port: 53
+      # path/sni используются только для doh/dot и здесь не нужны.
+      # Для DoH путь должен начинаться с "/" и не содержать "?" и "#".
       rule: .*github\.com
+  # Статические A-записи: домен (без завершающей точки) -> IPv4-адрес.
+  # Запросы других типов или неизвестные имена уходят в upstream-резолверы.
   records:
     test.lan: 10.10.10.10
+  # Сертификат и ключ для локальных слушателей DoT/DoH (должны быть заданы парой).
+  # Нужны только если dns.dot.enable или dns.doh.enable = true.
+  # Пример генерации self-signed:
+  #   openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  #     -keyout /etc/t2s/tls/dns.key -out /etc/t2s/tls/dns.crt \
+  #     -subj "/CN=t2s dns" -addext "subjectAltName=IP:127.1.1.53"
+  tls:
+    cert: /etc/t2s/tls/dns.crt
+    key: /etc/t2s/tls/dns.key
+  # Локальный DoT-слушатель (DNS over TLS, порт по умолчанию 853).
+  dot:
+    enable: false
+    # Пустое значение = взять dns.listen; можно указать отдельный IP.
+    listen: 127.1.1.53
+    # Порт 1..65535 (по умолчанию 853).
+    port: 853
+  # Локальный DoH-слушатель (DNS over HTTPS, порт по умолчанию 443).
+  doh:
+    enable: false
+    # Пустое значение = взять dns.listen; можно указать отдельный IP.
+    listen: 127.1.1.53
+    # Порт 1..65535 (по умолчанию 443).
+    port: 443
+    # Путь endpoint'а DoH: должен начинаться с "/" и не содержать "?" и "#".
+    # По умолчанию /dns-query; поддерживаются GET ?dns=<base64url> и POST application/dns-message.
+    path: /dns-query

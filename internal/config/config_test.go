@@ -81,6 +81,12 @@ func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
 	if cfg.DNS.Records == nil {
 		t.Error("dns.records must be initialized to a non-nil map")
 	}
+	if cfg.DNS.DoT.Port != 853 || cfg.DNS.DoH.Port != 443 || cfg.DNS.DoH.Path != "/dns-query" {
+		t.Errorf("dot/doh defaults = %+v / %+v, want ports 853/443 and path /dns-query", cfg.DNS.DoT, cfg.DNS.DoH)
+	}
+	if cfg.DNS.DoT.Listen != cfg.DNS.Listen || cfg.DNS.DoH.Listen != cfg.DNS.Listen {
+		t.Errorf("dot/doh listen defaults = %q/%q, want %q", cfg.DNS.DoT.Listen, cfg.DNS.DoH.Listen, cfg.DNS.Listen)
+	}
 }
 
 func TestNewValidatesSocksProtoOnlyForSocksProxy(t *testing.T) {
@@ -145,6 +151,36 @@ func TestNewValidatesProxyAndDNS(t *testing.T) {
 			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: udp\n      port: 53\n      rule: \"[\"\n",
 			want:    "compile dns rule",
 		},
+		{
+			name:    "tls cert without key",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  tls:\n    cert: /tmp/dns.crt\n",
+			want:    "must be set together",
+		},
+		{
+			name:    "dot without dns enabled",
+			content: "proxy:\n  type: socks\ndns:\n  listen: 127.0.0.1\n  tls:\n    cert: /tmp/dns.crt\n    key: /tmp/dns.key\n  dot:\n    enable: true\n",
+			want:    "dns.enable is required",
+		},
+		{
+			name:    "doh without tls",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n  doh:\n    enable: true\n",
+			want:    "dns.tls.cert and dns.tls.key are required",
+		},
+		{
+			name:    "invalid dot port",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n  tls:\n    cert: /tmp/dns.crt\n    key: /tmp/dns.key\n  dot:\n    enable: true\n    port: 70000\n",
+			want:    "dns.dot.port",
+		},
+		{
+			name:    "invalid doh path",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n  tls:\n    cert: /tmp/dns.crt\n    key: /tmp/dns.key\n  doh:\n    enable: true\n    path: dns-query\n",
+			want:    "dns.doh.path",
+		},
+		{
+			name:    "invalid upstream doh path",
+			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: doh\n      path: dns-query\n      rule: \".*\"\n",
+			want:    "dns.resolvers[0].path",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,6 +189,35 @@ func TestNewValidatesProxyAndDNS(t *testing.T) {
 				t.Fatalf("New() error = %v, want substring %q", err, tt.want)
 			}
 		})
+	}
+}
+
+func TestNewAppliesDoTAndDoHDefaults(t *testing.T) {
+	path := writeConfig(t, `proxy:
+  type: socks
+dns:
+  enable: true
+  listen: 127.0.0.1
+  resolvers:
+    - ip: 1.1.1.1
+      rule: ".*"
+  tls:
+    cert: /tmp/dns.crt
+    key: /tmp/dns.key
+  dot:
+    enable: true
+  doh:
+    enable: true
+`)
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if cfg.DNS.DoT.Listen != "127.0.0.1" || cfg.DNS.DoT.Port != 853 {
+		t.Errorf("dot defaults = %+v, want 127.0.0.1:853", cfg.DNS.DoT)
+	}
+	if cfg.DNS.DoH.Listen != "127.0.0.1" || cfg.DNS.DoH.Port != 443 || cfg.DNS.DoH.Path != "/dns-query" {
+		t.Errorf("doh defaults = %+v, want 127.0.0.1:443 /dns-query", cfg.DNS.DoH)
 	}
 }
 
@@ -175,6 +240,36 @@ dns:
 	resolver := cfg.DNS.Resolvers[0]
 	if resolver.Proto != "udp" || resolver.Port != 53 || resolver.Re == nil {
 		t.Errorf("resolver defaults = %+v, want udp/53 and compiled rule", resolver)
+	}
+}
+
+func TestNewAppliesUpstreamDoTDoHDefaults(t *testing.T) {
+	path := writeConfig(t, `proxy:
+  type: socks
+dns:
+  listen: 127.0.0.1
+  resolvers:
+    - ip: 1.1.1.1
+      proto: dot
+      rule: ".*"
+    - ip: 1.1.1.1
+      proto: doh
+      rule: ".*"
+`)
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if len(cfg.DNS.Resolvers) != 2 {
+		t.Fatalf("resolvers = %d, want 2", len(cfg.DNS.Resolvers))
+	}
+	dot := cfg.DNS.Resolvers[0]
+	if dot.Port != 853 {
+		t.Errorf("dot resolver port = %d, want 853", dot.Port)
+	}
+	doh := cfg.DNS.Resolvers[1]
+	if doh.Port != 443 || doh.Path != "/dns-query" {
+		t.Errorf("doh resolver defaults = %+v, want port 443 and path /dns-query", doh)
 	}
 }
 

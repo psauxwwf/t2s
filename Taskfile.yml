@@ -73,7 +73,7 @@ tasks:
 
   dnstt:build:
     desc: Build the dnstt server Docker image
-    dir: "{{.ROOT_DIR}}/dnstt"
+    dir: "{{.ROOT_DIR}}/docker/dnstt"
     preconditions:
       - sh: command -v docker
         msg: Docker is required
@@ -82,7 +82,7 @@ tasks:
 
   dnstt:up:
     desc: Build and start dnstt with docker compose
-    dir: "{{.ROOT_DIR}}/dnstt"
+    dir: "{{.ROOT_DIR}}/docker/dnstt"
     preconditions:
       - sh: command -v docker
         msg: Docker is required
@@ -91,7 +91,7 @@ tasks:
 
   dnstt:push:
     desc: Push the dnstt server Docker image
-    dir: "{{.ROOT_DIR}}/dnstt"
+    dir: "{{.ROOT_DIR}}/docker/dnstt"
     deps: [dnstt:build]
     preconditions:
       - sh: command -v docker

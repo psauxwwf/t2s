@@ -33,7 +33,7 @@ Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent 
 - `task build` — static Linux amd64 build into `bin/t2s` with `VERSION_LDFLAGS`.
 - `task release VERSION=v1.2.3` — build and publish a GitHub release.
 - `task dnstt:build`, `task dnstt:up`, `task dnstt:push` — DNSTT server Docker
-  image tasks (require Docker and the local `dnstt/` compose files).
+  image tasks (require Docker and the local `docker/dnstt/` compose files).
 
 Always run `task check`, `task test`, and `task build` after behavior changes.
 
