@@ -16,8 +16,6 @@ import (
 	"t2s/pkg/shell"
 )
 
-const tunAddress = "100.64.255.2/32"
-
 // Tunnel owns the lifecycle of the DNS server, tun backend, and routes.
 type Tunnel struct {
 	ipro    *ipro
@@ -179,11 +177,17 @@ func (t *Tunnel) shutdown() error {
 
 func (t *Tunnel) setDefaultRoute() error {
 	device := t.tun.Device()
+	route := t.tun.Route()
 	if _, err := shell.New("ip", "link", "set", device, "up").Run(); err != nil {
 		return fmt.Errorf("bring up %s: %w", device, err)
 	}
-	if _, err := shell.New("ip", "addr", "add", tunAddress, "dev", device).Run(); err != nil {
-		return fmt.Errorf("set %s on %s: %w", tunAddress, device, err)
+	addrArgs := []string{"addr", "add", route.Address}
+	if route.Peer != "" {
+		addrArgs = append(addrArgs, "peer", route.Peer)
+	}
+	addrArgs = append(addrArgs, "dev", device)
+	if _, err := shell.New("ip", addrArgs...).Run(); err != nil {
+		return fmt.Errorf("set %s on %s: %w", route.Address, device, err)
 	}
 
 	if !t.ipro.metricExists {
@@ -198,10 +202,16 @@ func (t *Tunnel) setDefaultRoute() error {
 		}
 	}
 
-	if _, err := shell.New(
-		"ip", "route", "add", "default", "dev", device,
-		"proto", "static", "metric", strconv.Itoa(t.ipro.metric),
-	).Run(); err != nil {
+	routeArgs := []string{"route", "add", "default"}
+	if route.Gateway != "" {
+		routeArgs = append(routeArgs, "via", route.Gateway)
+	}
+	routeArgs = append(routeArgs,
+		"dev", device,
+		"proto", "static",
+		"metric", strconv.Itoa(t.ipro.metric),
+	)
+	if _, err := shell.New("ip", routeArgs...).Run(); err != nil {
 		return fmt.Errorf("set default route via %s: %w", device, err)
 	}
 	return nil

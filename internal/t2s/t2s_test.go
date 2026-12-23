@@ -11,6 +11,7 @@ import (
 
 	"t2s/internal/config"
 	"t2s/internal/dns"
+	"t2s/internal/tun"
 )
 
 func testLogger() *slog.Logger {
@@ -167,6 +168,7 @@ exit 2`)
 type fakeBackend struct {
 	device string
 	host   string
+	route  tun.Route
 	stopN  int
 }
 
@@ -174,6 +176,67 @@ func (f *fakeBackend) Run(context.Context) <-chan error { return make(chan error
 func (f *fakeBackend) Stop() error                      { f.stopN++; return nil }
 func (f *fakeBackend) Device() string                   { return f.device }
 func (f *fakeBackend) Host() string                     { return f.host }
+func (f *fakeBackend) Route() tun.Route {
+	if f.route.Address == "" {
+		return tun.Route{Address: "100.64.255.2/32"}
+	}
+	return f.route
+}
+
+func TestSetDefaultRouteUsesBackendRoute(t *testing.T) {
+	tests := []struct {
+		name  string
+		route tun.Route
+		want  []string
+	}{
+		{
+			name:  "tun2socks default",
+			route: tun.Route{Address: "100.64.255.2/32"},
+			want: []string{
+				"link set tun0 up",
+				"addr add 100.64.255.2/32 dev tun0",
+				"route add default dev tun0 proto static metric 512",
+			},
+		},
+		{
+			name: "point-to-point",
+			route: tun.Route{
+				Address: "100.64.255.1/32",
+				Peer:    "100.64.255.2/32",
+				Gateway: "100.64.255.2",
+			},
+			want: []string{
+				"link set tun0 up",
+				"addr add 100.64.255.1/32 peer 100.64.255.2/32 dev tun0",
+				"route add default via 100.64.255.2 dev tun0 proto static metric 512",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			writeFakeCommand(t, "ip", `echo "$*" >> "$LOG_FILE"`)
+			logPath := filepath.Join(t.TempDir(), "ip.log")
+			t.Setenv("LOG_FILE", logPath)
+			tunnel := &Tunnel{
+				tun:    &fakeBackend{device: "tun0", route: tt.route},
+				ipro:   &ipro{metricExists: true, metric: 512},
+				logger: testLogger(),
+			}
+			if err := tunnel.setDefaultRoute(); err != nil {
+				t.Fatalf("setDefaultRoute() error = %v", err)
+			}
+			logged, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("read command log: %v", err)
+			}
+			for _, line := range tt.want {
+				if !strings.Contains(string(logged), line+"\n") {
+					t.Errorf("command log = %q, want line %q", logged, line)
+				}
+			}
+		})
+	}
+}
 
 func TestDeleteRoutesJoinsAllErrors(t *testing.T) {
 	writeFakeCommand(t, "ip", `echo "boom" >&2; exit 1`)

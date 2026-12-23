@@ -84,6 +84,9 @@ func TestNewAppliesDefaultsWithoutDNSPointerPanic(t *testing.T) {
 	if cfg.SSH.Port != 22 {
 		t.Errorf("ssh port = %d, want 22", cfg.SSH.Port)
 	}
+	if cfg.SSH.Mode != SSHModeSocks {
+		t.Errorf("ssh mode = %q, want %q", cfg.SSH.Mode, SSHModeSocks)
+	}
 	if cfg.DNS.Enable || cfg.DNS.Render || cfg.DNS.Resolvectl {
 		t.Errorf("omitted dns bools must default to false: %+v", cfg.DNS)
 	}
@@ -220,6 +223,123 @@ func TestNewValidatesProxyAndDNS(t *testing.T) {
 			name:    "invalid upstream doh path",
 			content: "proxy:\n  type: socks\ndns:\n  enable: true\n  listen: 127.0.0.1\n  resolvers:\n    - ip: 1.1.1.1\n      proto: doh\n      path: dns-query\n      rule: \".*\"\n",
 			want:    "dns.resolvers[0].path",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(writeConfig(t, tt.content))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("New() error = %v, want substring %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestNewSSHTunModeDefaults(t *testing.T) {
+	path := writeConfig(t, `proxy:
+  type: ssh
+interface:
+  device: tun3
+ssh:
+  mode: tun
+  host: 1.3.3.8
+  remote_interface: eth0
+`)
+	cfg, err := New(path)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if cfg.SSH.LocalIP != "100.64.255.1" || cfg.SSH.RemoteIP != "100.64.255.2" {
+		t.Errorf("ssh IPs = %q / %q, want defaults", cfg.SSH.LocalIP, cfg.SSH.RemoteIP)
+	}
+	if cfg.SSH.LocalTun != 3 {
+		t.Errorf("ssh local tun = %d, want 3", cfg.SSH.LocalTun)
+	}
+	if cfg.SSH.RemoteInterface != "eth0" {
+		t.Errorf("ssh remote interface = %q, want eth0", cfg.SSH.RemoteInterface)
+	}
+	if cfg.SSH.RemoteCommand != "" {
+		t.Errorf("ssh remote command = %q, want empty for generated setup", cfg.SSH.RemoteCommand)
+	}
+}
+
+func TestNewValidatesSSHTunMode(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name: "invalid mode",
+			content: `proxy:
+  type: ssh
+ssh:
+  mode: ppp
+`,
+			want: "ssh.mode",
+		},
+		{
+			name: "invalid local ip",
+			content: `proxy:
+  type: ssh
+ssh:
+  mode: tun
+  local_ip: not-an-ip
+`,
+			want: "ssh.local_ip",
+		},
+		{
+			name: "invalid remote ip",
+			content: `proxy:
+  type: ssh
+ssh:
+  mode: tun
+  remote_ip: 2001:db8::2
+`,
+			want: "ssh.remote_ip",
+		},
+		{
+			name: "same ips",
+			content: `proxy:
+  type: ssh
+ssh:
+  mode: tun
+  local_ip: 100.64.255.1
+  remote_ip: 100.64.255.1
+`,
+			want: "must differ",
+		},
+		{
+			name: "invalid device",
+			content: `proxy:
+  type: ssh
+interface:
+  device: utun0
+ssh:
+  mode: tun
+`,
+			want: "interface.device",
+		},
+		{
+			name: "non-canonical device",
+			content: `proxy:
+  type: ssh
+interface:
+  device: tun01
+ssh:
+  mode: tun
+`,
+			want: "interface.device",
+		},
+		{
+			name: "negative remote tun",
+			content: `proxy:
+  type: ssh
+ssh:
+  mode: tun
+  remote_tun: -1
+`,
+			want: "ssh.remote_tun",
 		},
 	}
 	for _, tt := range tests {

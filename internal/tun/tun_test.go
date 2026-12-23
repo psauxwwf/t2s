@@ -112,6 +112,77 @@ func TestChiselClientConfigUsesUDPSocks(t *testing.T) {
 	}
 }
 
+func TestSSHBackendTunOptsAndRoute(t *testing.T) {
+	cfg := &config.Config{
+		Interface: config.Interface{Device: "tun2"},
+		SSH: config.SSH{
+			Username:  "user",
+			Host:      "ssh.example.com",
+			Port:      2222,
+			Mode:      config.SSHModeTun,
+			LocalIP:   "100.64.255.1",
+			RemoteIP:  "100.64.255.2",
+			LocalTun:  2,
+			RemoteTun: 3,
+		},
+		RelayPort: 12345,
+	}
+	backend := newSSH(cfg).(*sshBackend)
+	opts := backend.opts()
+	joined := strings.Join(opts, " ")
+	for _, want := range []string{"-p 2222", "-w 2:3"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("opts = %q, want substring %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, " -D ") {
+		t.Errorf("tun mode opts must not use -D: %q", joined)
+	}
+	if strings.Contains(joined, " -N ") {
+		t.Errorf("tun mode opts must not use -N: %q", joined)
+	}
+	if got, want := opts[len(opts)-2], "user@ssh.example.com"; got != want {
+		t.Errorf("destination = %q, want %q", got, want)
+	}
+	script := opts[len(opts)-1]
+	for _, want := range []string{
+		`tun=tun3`,
+		`ip addr replace 100.64.255.2/32 peer 100.64.255.1/32 dev "$tun"`,
+		`ip link set "$tun" up`,
+		`sysctl -w net.ipv4.ip_forward=1`,
+		`as_root ip -4 route show default`,
+		`iptables -t nat -A POSTROUTING -s 100.64.255.1/32 -o "$iface" -j MASQUERADE`,
+		`sleep 2147483647`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("generated remote command = %q, want substring %q", script, want)
+		}
+	}
+	route := backend.Route()
+	if route.Address != "100.64.255.1/32" || route.Peer != "100.64.255.2/32" || route.Gateway != "100.64.255.2" {
+		t.Errorf("Route() = %+v, want point-to-point local/remote route", route)
+	}
+
+	cfg.SSH.RemoteInterface = "ens3"
+	opts = newSSH(cfg).(*sshBackend).opts()
+	if got := opts[len(opts)-1]; !strings.Contains(got, "iface='ens3'") || strings.Contains(got, "route show default") {
+		t.Errorf("remote interface command = %q, want explicit iface=ens3 without autodetection", got)
+	}
+
+	cfg.SSH.RemoteCommand = "ip link set tun3 up && sleep 2147483647"
+	opts = newSSH(cfg).(*sshBackend).opts()
+	joined = strings.Join(opts, " ")
+	if strings.Contains(joined, " -N ") {
+		t.Errorf("remote command opts must not use -N: %q", joined)
+	}
+	if got, want := opts[len(opts)-2], "user@ssh.example.com"; got != want {
+		t.Errorf("destination = %q, want %q", got, want)
+	}
+	if got := opts[len(opts)-1]; got != cfg.SSH.RemoteCommand {
+		t.Errorf("remote command = %q, want %q", got, cfg.SSH.RemoteCommand)
+	}
+}
+
 func TestSSHBackendOpts(t *testing.T) {
 	cfg := &config.Config{
 		Interface: config.Interface{Device: "tun0"},

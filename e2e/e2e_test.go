@@ -217,7 +217,7 @@ func TestSocksBackends(t *testing.T) {
 						[]string{"-v", ssConfig + ":/etc/sing-box.json:ro"},
 						"run", "-c", "/etc/sing-box.json")
 				case "helper":
-					startContainer(t, proxyName, alpineImage, clientNet,
+					startContainer(t, proxyName, debianImage, clientNet,
 						[]string{"-v", e2e.ssServer + ":/ssserver:ro"},
 						"/ssserver", "-listen", listen, "-method", tc.ssMethod, "-password", tc.password)
 				default:
@@ -257,28 +257,22 @@ func TestSSHBackend(t *testing.T) {
 	targetNet := newNetwork(t, "ssh-target")
 	targetName, targetIP := startTarget(t, targetNet)
 
-	sshDir := makeSSHDir(t)
 	keyPath, publicKey := makeSSHKey(t)
+	keyDir := writeAuthorizedKeys(t, publicKey)
 
 	sshName := newName("ssh", "server")
 	opts := []string{
-		"-e", "PUID=1000",
-		"-e", "PGID=1000",
-		"-e", "TZ=UTC",
-		"-e", "USER_NAME=t2s",
-		"-e", "PUBLIC_KEY=" + publicKey,
-		"-e", "SUDO_ACCESS=false",
-		"-e", "PASSWORD_ACCESS=false",
-		"-v", sshDir + ":/config",
+		"--entrypoint", "sh",
+		"-v", keyDir + ":/keys:ro",
 	}
-	startContainer(t, sshName, sshdImage, clientNet, opts)
+	startContainer(t, sshName, sshdImage, clientNet, opts, "-c", sshdRunScript)
 	connectNetwork(t, sshName, targetNet)
 	sshClientIP := containerIP(t, sshName, clientNet)
 	sshTargetIP := containerIP(t, sshName, targetNet)
 	waitTCP(t, sshClientIP, 2222, 30*time.Second, sshName)
 
 	backend := fmt.Sprintf(`ssh:
-  username: t2s
+  username: root
   host: %s
   port: 2222
   args:
@@ -301,6 +295,63 @@ func TestSSHBackend(t *testing.T) {
 		fmt.Sprintf("http://%s:8080/", targetIP),
 		sshTargetIP, e2e.containerWait,
 		clientName, sshName, targetName)
+}
+
+func TestSSHBackendTun(t *testing.T) {
+	clientNet := newNetwork(t, "ssh-tun-client")
+	targetNet := newNetwork(t, "ssh-tun-target")
+	targetName, targetIP := startTarget(t, targetNet)
+
+	keyPath, publicKey := makeSSHKey(t)
+	keyDir := writeAuthorizedKeys(t, publicKey)
+
+	sshName := newName("ssh", "tun-server")
+	opts := []string{
+		"--entrypoint", "sh",
+		"--cap-add", "NET_ADMIN",
+		"--device", "/dev/net/tun",
+		"--sysctl", "net.ipv4.ip_forward=1",
+		"-v", keyDir + ":/keys:ro",
+	}
+	startContainer(t, sshName, sshdImage, clientNet, opts, "-c", sshdRunScript)
+	connectNetwork(t, sshName, targetNet)
+	sshClientIP := containerIP(t, sshName, clientNet)
+	sshTargetIP := containerIP(t, sshName, targetNet)
+	waitTCP(t, sshClientIP, 2222, 30*time.Second, sshName)
+
+	mustDocker(t, "exec", targetName, "ip", "route", "add", "100.64.255.0/30", "via", sshTargetIP)
+
+	backend := fmt.Sprintf(`ssh:
+  username: root
+  host: %s
+  port: 2222
+  mode: tun
+  local_ip: 100.64.255.1
+  remote_ip: 100.64.255.2
+  remote_tun: 0
+  args:
+    - -i
+    - /keys/id_ed25519
+    - -o
+    - StrictHostKeyChecking=no
+    - -o
+    - UserKnownHostsFile=/dev/null
+    - -o
+    - IdentitiesOnly=yes
+    - -o
+    - BatchMode=yes
+    - -o
+    - LogLevel=ERROR`, sshClientIP)
+	cfg := writeConfig(t, baseConfig("  type: ssh", sshClientIP+"/32 dev eth0", backend))
+	clientName := startClientWith(t, clientNet, cfg, nil,
+		keyPath+":/keys/id_ed25519:ro", e2e.dnsProbe+":/usr/local/bin/dnsprobe:ro")
+
+	logs := []string{clientName, sshName, targetName}
+	waitTunnel(t, clientName,
+		fmt.Sprintf("http://%s:8080/", targetIP),
+		"100.64.255.1", e2e.containerWait, logs...)
+	waitProbe(t, clientName, "203.0.113.55", 10*time.Second, logs,
+		"-proto", "udp", "-addr", targetIP+":5355", "-name", "udp.example")
 }
 
 func TestChiselBackend(t *testing.T) {
@@ -537,7 +588,7 @@ func TestDNSTTBackend(t *testing.T) {
 				"-v", e2e.dnsttServer + ":/dnstt-server:ro",
 				"-v", keyDir + ":/keys:ro",
 			}
-			startContainer(t, dnsttName, alpineImage, clientNet, opts,
+			startContainer(t, dnsttName, debianImage, clientNet, opts,
 				"/dnstt-server", "-udp", ":53",
 				"-privkey-file", "/keys/server.key",
 				"t.example.com", upstreamIP+":1080")
@@ -557,7 +608,7 @@ func TestDNSTTBackend(t *testing.T) {
 					"-v", e2e.dnsForward + ":/dnsforward:ro",
 					"-v", certDir + ":/certs:ro",
 				}
-				startContainer(t, fwdName, alpineImage, clientNet, fwdOpts,
+				startContainer(t, fwdName, debianImage, clientNet, fwdOpts,
 					"/dnsforward",
 					"-upstream", dnsttClientIP+":53",
 					"-cert", "/certs/server.crt",

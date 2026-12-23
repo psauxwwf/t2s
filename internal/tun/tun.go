@@ -18,7 +18,18 @@ import (
 	"t2s/internal/config"
 )
 
-// Backend is a tunnel backend that runs a tun2socks engine.
+// Route describes the local tun address and optional default route next hop.
+type Route struct {
+	// Address is the local address assigned to the tun device, with prefix.
+	Address string
+	// Peer is the optional point-to-point peer address, with prefix.
+	Peer string
+	// Gateway is the optional default route next hop. When empty, t2s installs
+	// an on-link default route through the tun device.
+	Gateway string
+}
+
+// Backend is a tunnel backend that provides a tun device for t2s routing.
 type Backend interface {
 	// Run starts the backend and returns a channel that may receive a runtime
 	// error. The backend stops when ctx is canceled or Stop is called.
@@ -29,6 +40,8 @@ type Backend interface {
 	Device() string
 	// Host returns a host or IP that must bypass the tunnel, or an empty string.
 	Host() string
+	// Route returns the local addressing and default route configuration.
+	Route() Route
 }
 
 // New creates the backend configured by cfg.Proxy.Type.
@@ -64,6 +77,8 @@ func engineStart() error
 //go:linkname engineStop github.com/xjasonlyu/tun2socks/v2/engine.stop
 func engineStop() error
 
+const defaultTunAddress = "100.64.255.2/32"
+
 type tunnel struct {
 	key    *engine.Key
 	host   string
@@ -87,6 +102,10 @@ func newTunnel(device, proto, username, password, host, args string, port int) *
 
 func (t *tunnel) Device() string { return t.device }
 func (t *tunnel) Host() string   { return t.host }
+
+func (t *tunnel) Route() Route {
+	return Route{Address: defaultTunAddress}
+}
 
 func (t *tunnel) start(ctx context.Context) chan error {
 	errch := make(chan error, 1)

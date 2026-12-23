@@ -29,12 +29,12 @@ import (
 
 const (
 	clientImage   = "t2s-e2e-client:latest"
-	alpineImage   = "alpine:3.22"
+	sshdImage     = "t2s-e2e-sshd:latest"
+	debianImage   = "debian:13-slim"
 	gostImage     = "ghcr.io/go-gost/gost:latest"
 	singBoxImage  = "ghcr.io/sagernet/sing-box:latest"
 	ssserverImage = "ghcr.io/shadowsocks/ssserver-rust:latest"
 	chiselImage   = "ghcr.io/jpillora/chisel:latest"
-	sshdImage     = "lscr.io/linuxserver/openssh-server:latest"
 )
 
 type suite struct {
@@ -90,6 +90,10 @@ func runMain(m *testing.M) int {
 
 	if out, err := dockerOutput(5*time.Minute, "build", "-q", "-t", clientImage, "-f", "testdata/client.Dockerfile", "testdata"); err != nil {
 		fmt.Fprintf(os.Stderr, "build client image: %v\n%s\n", err, out)
+		return 1
+	}
+	if out, err := dockerOutput(5*time.Minute, "build", "-q", "-t", sshdImage, "-f", "testdata/sshd.Dockerfile", "testdata"); err != nil {
+		fmt.Fprintf(os.Stderr, "build sshd image: %v\n%s\n", err, out)
 		return 1
 	}
 
@@ -333,13 +337,13 @@ func startClientWith(t *testing.T, network, configPath string, extraOpts []strin
 func startTarget(t *testing.T, network string, certDirs ...string) (string, string) {
 	t.Helper()
 	name := newName("target", "http")
-	opts := []string{"-v", e2e.targetBin + ":/target:ro"}
+	opts := []string{"--cap-add", "NET_ADMIN", "-v", e2e.targetBin + ":/target:ro"}
 	args := []string{"/target"}
 	if len(certDirs) > 0 && certDirs[0] != "" {
 		opts = append(opts, "-v", certDirs[0]+":/certs:ro")
 		args = append(args, "-cert", "/certs/server.crt", "-key", "/certs/server.key")
 	}
-	startContainer(t, name, alpineImage, network, opts, args...)
+	startContainer(t, name, clientImage, network, opts, args...)
 	ip := containerIP(t, name, network)
 	waitTCP(t, ip, 8080, 15*time.Second, name)
 	return name, ip
@@ -398,20 +402,38 @@ func waitLookup(t *testing.T, client, name, server, want string, timeout time.Du
 		name, server, want, lastOut, lastErr, formatLogs(logs))
 }
 
-func makeSSHDir(t *testing.T) string {
+func writeAuthorizedKeys(t *testing.T, publicKey string) string {
 	t.Helper()
 	dir := t.TempDir()
-	confDir := filepath.Join(dir, "sshd", "sshd_config.d")
-	if err := os.MkdirAll(confDir, 0o755); err != nil {
-		t.Fatalf("create sshd config dir: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, "authorized_keys"), []byte(publicKey+"\n"), 0o600); err != nil {
+		t.Fatalf("write authorized_keys: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(confDir, "01-forwarding.conf"), []byte("AllowTcpForwarding yes\n"), 0o644); err != nil {
-		t.Fatalf("write sshd config: %v", err)
-	}
-	t.Cleanup(func() {
-		ignoreDocker("run", "--rm", "-v", dir+":/c", alpineImage, "sh", "-c", "chmod -R a+rwX /c")
-	})
 	return dir
+}
+
+// sshdRunScript starts sshd in the foreground as root on port 2222 using the
+// authorized_keys mounted at /keys.
+const sshdRunScript = `mkdir -p /root/.ssh /run/sshd &&
+cp /keys/authorized_keys /root/.ssh/authorized_keys &&
+chmod 700 /root/.ssh && chmod 600 /root/.ssh/authorized_keys &&
+sed -i 's/^root:[^:]*:/root::/' /etc/shadow &&
+ssh-keygen -q -t ed25519 -N "" -f /tmp/hostkey &&
+exec /usr/sbin/sshd -D -e -f /dev/null -p 2222 -h /tmp/hostkey \
+  -o PermitRootLogin=yes -o PubkeyAuthentication=yes \
+  -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+  -o UsePAM=no -o PermitTunnel=yes -o AllowTcpForwarding=yes -o PidFile=none`
+
+func interfaceForIP(t *testing.T, container, ip string) string {
+	t.Helper()
+	out := mustDocker(t, "exec", container, "ip", "-o", "-4", "addr", "show")
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[2] == "inet" && strings.HasPrefix(fields[3], ip+"/") {
+			return strings.TrimSuffix(fields[1], ":")
+		}
+	}
+	t.Fatalf("container %s has no interface with IP %s:\n%s", container, ip, out)
+	return ""
 }
 
 func makeSSHKey(t *testing.T) (keyPath, publicKey string) {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -34,6 +35,12 @@ const (
 	ProtoSS    = "ss"
 	ProtoRelay = "relay"
 	ProtoHTTP  = "http"
+)
+
+// Supported SSH backend modes.
+const (
+	SSHModeSocks = "socks"
+	SSHModeTun   = "tun"
 )
 
 var (
@@ -72,13 +79,26 @@ type Socks struct {
 	Args     string `yaml:"args"`
 }
 
-// SSH configures the SSH SOCKS tunnel backend.
+// SSH configures the SSH tunnel backend. Mode "socks" uses ssh -D with
+// tun2socks; mode "tun" uses ssh -w with point-to-point tun addressing.
 type SSH struct {
-	Username string   `yaml:"username"`
-	Host     string   `yaml:"host"`
-	IP       string   `yaml:"-"`
-	Port     int      `yaml:"port"`
-	Args     []string `yaml:"args"`
+	Username  string `yaml:"username"`
+	Host      string `yaml:"host"`
+	IP        string `yaml:"-"`
+	Port      int    `yaml:"port"`
+	Mode      string `yaml:"mode"`
+	LocalIP   string `yaml:"local_ip"`
+	RemoteIP  string `yaml:"remote_ip"`
+	RemoteTun int    `yaml:"remote_tun"`
+	// RemoteInterface is the outbound interface used for NAT on the SSH server.
+	// When empty, t2s detects the interface of the remote default route.
+	RemoteInterface string `yaml:"remote_interface"`
+	// RemoteCommand overrides the generated remote tun setup command. It must
+	// stay running for the lifetime of the tunnel.
+	RemoteCommand string   `yaml:"remote_command"`
+	Args          []string `yaml:"args"`
+
+	LocalTun int `yaml:"-"`
 }
 
 // Chisel configures the chisel client backend.
@@ -187,6 +207,9 @@ func defaultConfig() Config {
 			Username: "user",
 			Host:     "ssh.host.com",
 			Port:     22,
+			Mode:     SSHModeSocks,
+			LocalIP:  "100.64.255.1",
+			RemoteIP: "100.64.255.2",
 			Args: []string{
 				"-o",
 				"ProxyCommand=cloudflared access ssh --hostname %h",
@@ -325,6 +348,17 @@ func applyDefaults(cfg *Config) {
 	if cfg.SSH.Port == 0 {
 		cfg.SSH.Port = 22
 	}
+	if cfg.SSH.Mode == "" {
+		cfg.SSH.Mode = SSHModeSocks
+	}
+	if cfg.SSH.Mode == SSHModeTun {
+		if cfg.SSH.LocalIP == "" {
+			cfg.SSH.LocalIP = "100.64.255.1"
+		}
+		if cfg.SSH.RemoteIP == "" {
+			cfg.SSH.RemoteIP = "100.64.255.2"
+		}
+	}
 	if cfg.DNS.Records == nil {
 		cfg.DNS.Records = map[string]string{}
 	}
@@ -383,6 +417,29 @@ func (cfg *Config) check() error {
 	case TypeSSH:
 		if cfg.SSH.Port <= 0 || cfg.SSH.Port > 65535 {
 			return fmt.Errorf("ssh.port: invalid %d", cfg.SSH.Port)
+		}
+		switch cfg.SSH.Mode {
+		case SSHModeSocks:
+		case SSHModeTun:
+			if err := validateIPv4("ssh.local_ip", cfg.SSH.LocalIP); err != nil {
+				return err
+			}
+			if err := validateIPv4("ssh.remote_ip", cfg.SSH.RemoteIP); err != nil {
+				return err
+			}
+			if cfg.SSH.LocalIP == cfg.SSH.RemoteIP {
+				return errors.New("ssh.local_ip and ssh.remote_ip must differ")
+			}
+			unit, err := sshTunUnit(cfg.Interface.Device)
+			if err != nil {
+				return err
+			}
+			if cfg.SSH.RemoteTun < 0 || cfg.SSH.RemoteTun > 65535 {
+				return fmt.Errorf("ssh.remote_tun: invalid %d", cfg.SSH.RemoteTun)
+			}
+			cfg.SSH.LocalTun = unit
+		default:
+			return fmt.Errorf("ssh.mode: unsupported %q", cfg.SSH.Mode)
 		}
 	case TypeChisel, TypeDNSTT:
 	default:
@@ -452,6 +509,26 @@ func (cfg *Config) check() error {
 		}
 	}
 	return nil
+}
+
+func validateIPv4(label, value string) error {
+	ip := net.ParseIP(value)
+	if ip == nil || ip.To4() == nil {
+		return fmt.Errorf("%s: %q is not a valid IPv4 address", label, value)
+	}
+	return nil
+}
+
+func sshTunUnit(device string) (int, error) {
+	suffix, ok := strings.CutPrefix(device, "tun")
+	if !ok || suffix == "" {
+		return 0, fmt.Errorf("interface.device %q must be tun<N> when ssh.mode is %q", device, SSHModeTun)
+	}
+	unit, err := strconv.Atoi(suffix)
+	if err != nil || unit < 0 || unit > 65535 || suffix != strconv.Itoa(unit) {
+		return 0, fmt.Errorf("interface.device %q must be tun<N> with N in 0..65535 when ssh.mode is %q", device, SSHModeTun)
+	}
+	return unit, nil
 }
 
 func (cfg *Config) prepareResolvers() error {
