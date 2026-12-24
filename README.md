@@ -83,6 +83,10 @@ sudo t2s service uninstall
 
 `service uninstall` stops/disables service and removes unit file. Binary `/usr/local/bin/t2s` is kept.
 
+During shutdown, t2s waits up to 5 seconds for the tun2socks engine. If the
+engine does not stop, t2s logs a warning, continues route cleanup, and exits;
+the engine's remaining cleanup is abandoned when the process exits.
+
 ## Flags
 
 Global flags:

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	_ "unsafe"
 
 	"github.com/xjasonlyu/tun2socks/v2/dialer"
@@ -77,7 +78,10 @@ func engineStart() error
 //go:linkname engineStop github.com/xjasonlyu/tun2socks/v2/engine.stop
 func engineStop() error
 
-const defaultTunAddress = "100.64.255.2/32"
+const (
+	defaultTunAddress = "100.64.255.2/32"
+	engineStopTimeout = 5 * time.Second
+)
 
 type tunnel struct {
 	key    *engine.Key
@@ -129,9 +133,26 @@ func (t *tunnel) Run(ctx context.Context) <-chan error {
 }
 
 func (t *tunnel) Stop() error {
+	return t.stop(engineStop, engineStopTimeout)
+}
+
+func (t *tunnel) stop(stopEngine func() error, timeout time.Duration) error {
 	t.stopOnce.Do(func() {
-		if err := engineStop(); err != nil {
-			t.stopErr = fmt.Errorf("stop tun engine: %w", err)
+		// engineStop has no cancellation support and can block in the network
+		// stack. If it times out, its goroutine remains until it returns or the
+		// process exits; cleanup must continue rather than wait indefinitely.
+		done := make(chan error, 1)
+		go func() { done <- stopEngine() }()
+
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.stopErr = fmt.Errorf("stop tun engine: %w", err)
+			}
+		case <-timer.C:
+			t.stopErr = fmt.Errorf("stop tun engine after %s: %w", timeout, context.DeadlineExceeded)
 		}
 	})
 	return t.stopErr

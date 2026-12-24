@@ -55,6 +55,8 @@ Always run `task check`, `task test`, and `task build` after behavior changes.
   `errors.Is`/`errors.As`. Return or log, not both.
 - Pass `context.Context` as the first argument of I/O functions; cancel and close
   all goroutines/resources on shutdown.
+- tun2socks engine shutdown is bounded to 5 seconds; on timeout, continue route
+  cleanup and let process exit terminate any stuck engine goroutine.
 - CLI contract: `cmd/t2s/main.go` builds the Cobra tree in `rootCmd()`, handles
   signals once in `main` using `signal.NotifyContext`, and lets Fang print errors
   and handle `--version`/`--help`. Do not add custom `man`/`completion` commands.

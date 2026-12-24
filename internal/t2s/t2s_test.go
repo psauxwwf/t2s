@@ -2,6 +2,7 @@ package t2s
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -166,14 +167,15 @@ exit 2`)
 }
 
 type fakeBackend struct {
-	device string
-	host   string
-	route  tun.Route
-	stopN  int
+	device  string
+	host    string
+	route   tun.Route
+	stopN   int
+	stopErr error
 }
 
 func (f *fakeBackend) Run(context.Context) <-chan error { return make(chan error) }
-func (f *fakeBackend) Stop() error                      { f.stopN++; return nil }
+func (f *fakeBackend) Stop() error                      { f.stopN++; return f.stopErr }
 func (f *fakeBackend) Device() string                   { return f.device }
 func (f *fakeBackend) Host() string                     { return f.host }
 func (f *fakeBackend) Route() tun.Route {
@@ -181,6 +183,40 @@ func (f *fakeBackend) Route() tun.Route {
 		return tun.Route{Address: "100.64.255.2/32"}
 	}
 	return f.route
+}
+
+func TestShutdownCleansRoutesAfterTunStopTimeout(t *testing.T) {
+	writeFakeCommand(t, "ip", `echo "$*" >> "$LOG_FILE"`)
+	logPath := filepath.Join(t.TempDir(), "ip.log")
+	t.Setenv("LOG_FILE", logPath)
+	svc, err := dns.New(config.DNS{Listen: "127.0.0.1"}, testLogger())
+	if err != nil {
+		t.Fatalf("dns.New() error = %v", err)
+	}
+	backend := &fakeBackend{device: "tun0", stopErr: context.DeadlineExceeded}
+	tunnel := &Tunnel{
+		tun:     backend,
+		dns:     svc,
+		ipro:    &ipro{metric: 512},
+		exclude: []string{"10.0.0.0/8"},
+		logger:  testLogger(),
+	}
+
+	if err := tunnel.shutdown(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("shutdown() = %v, want deadline exceeded", err)
+	}
+	logged, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read command log: %v", err)
+	}
+	for _, want := range []string{
+		"ro del 10.0.0.0/8",
+		"ro del default dev tun0 proto static metric 512",
+	} {
+		if !strings.Contains(string(logged), want+"\n") {
+			t.Errorf("command log = %q, want line %q", logged, want)
+		}
+	}
 }
 
 func TestSetDefaultRouteUsesBackendRoute(t *testing.T) {

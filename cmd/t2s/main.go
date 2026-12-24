@@ -211,6 +211,7 @@ Operational notes:
   - serve/fix/service require superuser privileges.
   - when running over SSH, add current SSH peer IP to interface.exclude.
   - use resolver rules + custom records for DNS leak control.
+  - shutdown waits up to 5 seconds for tun2socks before continuing cleanup.
 `,
 		Example: `  # Generate default config
   t2s save --config /etc/t2s/config.yaml
@@ -252,6 +253,8 @@ Operational notes:
 		Short: "Start tunnel routing",
 		Long: `Serve initializes DNS manager, starts the selected proxy backend,
 configures routes, then switches default route to the tun device.
+
+Shutdown waits up to 5 seconds for tun2socks before continuing cleanup.
 
 This is the default action when t2s is called without a subcommand.`,
 		Example: `  t2s serve --config /etc/t2s/config.yaml

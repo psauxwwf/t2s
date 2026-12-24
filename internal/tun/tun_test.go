@@ -24,6 +24,71 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func TestTunnelStop(t *testing.T) {
+	stopErr := errors.New("engine error")
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "success"},
+		{name: "engine error", err: stopErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tun := &tunnel{}
+			calls := 0
+			stop := func() error {
+				calls++
+				return tt.err
+			}
+			for range 2 {
+				if err := tun.stop(stop, time.Second); !errors.Is(err, tt.err) {
+					t.Fatalf("stop() = %v, want %v", err, tt.err)
+				}
+			}
+			if calls != 1 {
+				t.Fatalf("engine stop calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestTunnelStopTimeoutConcurrent(t *testing.T) {
+	tun := &tunnel{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	stop := func() error {
+		close(started)
+		<-release
+		close(finished)
+		return nil
+	}
+	defer func() {
+		close(release)
+		<-finished
+	}()
+
+	const callers = 8
+	results := make(chan error, callers)
+	for range callers {
+		go func() { results <- tun.stop(stop, 30*time.Millisecond) }()
+	}
+	<-started
+	for range callers {
+		select {
+		case err := <-results:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("stop() = %v, want deadline exceeded", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("concurrent stop did not return")
+		}
+	}
+	if err := tun.stop(stop, time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("repeated stop() = %v, want deadline exceeded", err)
+	}
+}
+
 func TestProxyURL(t *testing.T) {
 	tests := []struct {
 		name                    string
