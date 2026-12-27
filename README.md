@@ -16,14 +16,19 @@ Also supports Tor via local SOCKS endpoint (`proxy.type: socks`).
 Requires Go 1.27 or newer.
 
 ```bash
-task build                  # static Linux amd64 binary in bin/t2s
+task build                  # static Linux amd64 binary in bin/t2s (PGO auto)
 task check                  # go vet, go fmt, go fix
 task test                   # check + go test ./... + go test -race ./...
 task e2e                    # build + Docker end-to-end tests
+task bench                  # build + Docker load benchmarks (socks, ssh)
+task pgo                    # regenerate cmd/t2s/default.pgo from load profiles
 task release VERSION=v1.2.3 # build and publish a GitHub release
 ```
 
 `bin/t2s --version` reports the version and commit injected by `task build`.
+`task build` uses `-pgo=auto`, so the committed `cmd/t2s/default.pgo` profile is
+applied automatically. Regenerate it with `task pgo`, which profiles the socks
+and ssh backends under load via `--cpuprofile`.
 DNSTT server image tasks are also available: `task dnstt:build`, `task dnstt:up`,
 and `task dnstt:push` (require Docker and the local `docker/dnstt/` compose files).
 
@@ -47,6 +52,17 @@ server's IP rather than the client's. Requires Docker with network access to
 pull test images and a prebuilt `bin/t2s` (handled by `task e2e`). The test
 files are guarded by the `e2e` build tag, so the regular `task test` remains
 Docker-free.
+
+`task bench` runs sustained-load benchmarks over the socks and ssh backends
+using 32 concurrent TCP echo streams for 8 seconds. Results report throughput,
+`t2s` CPU time, and throughput per `t2s` CPU second. Set `T2S_BIN` to compare
+prebuilt binaries, and `T2S_LOAD_PROFILE_DIR` to collect per-backend CPU profiles.
+To compare variants directly:
+
+```bash
+T2S_BIN=/path/to/t2s go test -tags e2e -run '^$' \
+  -bench 'Benchmark(Socks|SSH)Load' -benchtime=1x -count=3 ./e2e
+```
 
 ## Commands
 
@@ -94,6 +110,7 @@ Global flags:
 - `--config <path>` path to config yaml
 - `--level <debug|info|warn|error>` log level
 - `--log-file <path>` if set, JSON logs go to this file; otherwise logs are text to stderr only
+- `--cpuprofile <path>` write CPU profile to file (used for PGO generation)
 - `--version` print version and commit
 - `--help` show command help
 

@@ -40,6 +40,9 @@ Dependencies flow `cmd` → `internal` → `pkg`. `pkg/*` must stay independent 
   `ssh -w` tun modes), `chisel` (`http`/`ws`/`https`/`wss`, direct and via proxy,
   TCP and UDP), `dnstt` (`udp`/`dot`/`doh`),
   and the DNS proxy (UDP/TCP/DoT/DoH inbound; UDP/TCP/DoT/TCP-TLS/DoH upstreams).
+- `task bench` — depends on `build`, runs Docker load benchmarks (`socks`, `ssh`).
+- `task pgo` — depends on `build`, regenerates `cmd/t2s/default.pgo` from socks
+  and ssh load profiles collected via `--cpuprofile`.
 - `task release VERSION=v1.2.3` — build and publish a GitHub release.
 - `task dnstt:build`, `task dnstt:up`, `task dnstt:push` — DNSTT server Docker
   image tasks (require Docker and the local `docker/dnstt/` compose files).
@@ -63,5 +66,8 @@ Always run `task check`, `task test`, and `task build` after behavior changes.
 - Exit codes: `1` config, `2` init, `3` install/uninstall, `4` fatal runtime
   (`RestartForceExitStatus=4` in the systemd unit).
 - Config validation happens in `internal/config` before the tunnel starts.
+- `task build` uses `-pgo=auto` with the committed `cmd/t2s/default.pgo`
+  profile; do not disable inlining with `-gcflags=-l`. Regenerate the profile
+  with `task pgo` after hot-path changes.
 - Keep `README.md`, `--help`, `Taskfile.yml`, and this file in sync with behavior
   changes.

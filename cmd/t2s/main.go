@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/pprof"
 	"strings"
 	"syscall"
 	"time"
@@ -123,7 +124,29 @@ type options struct {
 	configPath  string
 	logFile     string
 	level       string
+	cpuProfile  string
 	parsedLevel slog.Level
+}
+
+func startCPUProfile(path string) (func() error, error) {
+	if path == "" {
+		return func() error { return nil }, nil
+	}
+	file, err := os.Create(path)
+	if err != nil {
+		return nil, fmt.Errorf("create cpu profile %q: %w", path, err)
+	}
+	if err := pprof.StartCPUProfile(file); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("start cpu profile: %w", err)
+	}
+	return func() error {
+		pprof.StopCPUProfile()
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("close cpu profile: %w", err)
+		}
+		return nil
+	}, nil
 }
 
 func (o *options) newLogger(stderr io.Writer) (*slog.Logger, func() error, error) {
@@ -247,6 +270,7 @@ Operational notes:
 	root.PersistentFlags().StringVar(&opts.configPath, "config", "", "path to config")
 	root.PersistentFlags().StringVar(&opts.logFile, "log-file", "", "path to JSON log file (optional)")
 	root.PersistentFlags().StringVar(&opts.level, "level", "info", "log level (debug, info, warn, error)")
+	root.PersistentFlags().StringVar(&opts.cpuProfile, "cpuprofile", "", "write CPU profile to file (for PGO generation)")
 
 	serveCmd := &cobra.Command{
 		Use:   "serve",
@@ -358,6 +382,16 @@ func serveTunnel(ctx context.Context, opts *options, timeout time.Duration, fix 
 	if fix {
 		action = "fix"
 	}
+
+	stopProfile, err := startCPUProfile(opts.cpuProfile)
+	if err != nil {
+		return newExitError(initCode, err)
+	}
+	defer func() {
+		if profileErr := stopProfile(); profileErr != nil {
+			err = errors.Join(err, profileErr)
+		}
+	}()
 
 	logger, closeLog, err := opts.newLogger(stderr)
 	if err != nil {

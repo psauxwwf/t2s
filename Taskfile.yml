@@ -16,7 +16,8 @@ vars:
   COMMIT:
     sh: git rev-parse --short HEAD 2>/dev/null || echo none
   LDFLAGS: "-extldflags '-static' -w -s -buildid="
-  GCFLAGS: "all=-dwarf=false -l"
+  GCFLAGS: "all=-dwarf=false"
+  PGO: "auto"
   VERSION_LDFLAGS: "-X main.version={{.VERSION}} -X main.commit={{.COMMIT}}"
 
 tasks:
@@ -59,6 +60,7 @@ tasks:
         -ldflags="{{.LDFLAGS}} {{.VERSION_LDFLAGS}}"
         -trimpath
         -gcflags="{{.GCFLAGS}}"
+        -pgo={{.PGO}}
         -o {{.APP_BIN | quote}}
         ./cmd/{{.APP}}
       - strip {{.APP_BIN | quote}}
@@ -73,6 +75,35 @@ tasks:
         msg: Docker is required
     cmds:
       - "{{.GOBIN}} test -tags e2e -v -count=1 ./e2e"
+
+  bench:
+    desc: Run Docker load benchmarks for socks and ssh backends
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required
+    cmds:
+      - "{{.GOBIN}} test -tags e2e -run '^$' -bench 'Benchmark(Socks|SSH)Load' -benchtime=1x ./e2e"
+
+  pgo:
+    desc: Regenerate cmd/t2s/default.pgo from socks and ssh load profiles
+    dir: "{{.ROOT_DIR}}"
+    deps: [build]
+    preconditions:
+      - sh: command -v docker
+        msg: Docker is required
+    cmds:
+      - rm -rf "{{.BIN}}/pgo"
+      - mkdir -p "{{.BIN}}/pgo"
+      - >
+        T2S_BIN="{{.APP_BIN}}" T2S_LOAD_PROFILE_DIR="{{.BIN}}/pgo"
+        {{.GOBIN}} test -tags e2e -run '^$' -bench 'Benchmark(Socks|SSH)Load'
+        -benchtime=1x -count=1 ./e2e
+      - >
+        {{.GOBIN}} tool pprof -proto
+        -output=cmd/t2s/default.pgo
+        "{{.APP_BIN}}" "{{.BIN}}/pgo/socks.pb.gz" "{{.BIN}}/pgo/ssh.pb.gz"
 
   release:
     desc: Build and publish a GitHub release
