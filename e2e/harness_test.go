@@ -44,6 +44,7 @@ type suite struct {
 	dnsForward    string
 	ssServer      string
 	dnsttServer   string
+	loadGen       string
 	containerWait time.Duration
 }
 
@@ -127,6 +128,12 @@ func runMain(m *testing.M) int {
 		return 1
 	}
 
+	loadGen := filepath.Join(dir, "loadgen")
+	if out, err := goBuild(loadGen, "./testdata/loadgen"); err != nil {
+		fmt.Fprintf(os.Stderr, "build loadgen: %v\n%s\n", err, out)
+		return 1
+	}
+
 	e2e = &suite{
 		t2sBin:        t2sBin,
 		targetBin:     targetBin,
@@ -134,6 +141,7 @@ func runMain(m *testing.M) int {
 		dnsForward:    dnsForward,
 		ssServer:      ssServer,
 		dnsttServer:   dnsttServer,
+		loadGen:       loadGen,
 		containerWait: 45 * time.Second,
 	}
 	return m.Run()
@@ -156,7 +164,7 @@ func dockerOutput(timeout time.Duration, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-func mustDocker(t *testing.T, args ...string) string {
+func mustDocker(t testing.TB, args ...string) string {
 	t.Helper()
 	out, err := dockerOutput(2*time.Minute, args...)
 	if err != nil {
@@ -181,7 +189,7 @@ func newName(prefix, label string) string {
 	return fmt.Sprintf("t2s-e2e-%s-%s-%s", prefix, label, randomSuffix())
 }
 
-func newNetwork(t *testing.T, label string) string {
+func newNetwork(t testing.TB, label string) string {
 	t.Helper()
 	name := newName("net", label)
 	mustDocker(t, "network", "create", "--driver", "bridge", name)
@@ -189,7 +197,7 @@ func newNetwork(t *testing.T, label string) string {
 	return name
 }
 
-func startContainer(t *testing.T, name, image, network string, opts []string, cmd ...string) {
+func startContainer(t testing.TB, name, image, network string, opts []string, cmd ...string) {
 	t.Helper()
 	args := []string{"run", "-d", "--name", name, "--network", network}
 	args = append(args, opts...)
@@ -199,12 +207,12 @@ func startContainer(t *testing.T, name, image, network string, opts []string, cm
 	t.Cleanup(func() { ignoreDocker("rm", "-f", name) })
 }
 
-func connectNetwork(t *testing.T, name, network string) {
+func connectNetwork(t testing.TB, name, network string) {
 	t.Helper()
 	mustDocker(t, "network", "connect", network, name)
 }
 
-func containerIP(t *testing.T, name, network string) string {
+func containerIP(t testing.TB, name, network string) string {
 	t.Helper()
 	format := fmt.Sprintf(`{{(index .NetworkSettings.Networks %q).IPAddress}}`, network)
 	ip := mustDocker(t, "inspect", "-f", format, name)
@@ -214,13 +222,13 @@ func containerIP(t *testing.T, name, network string) string {
 	return ip
 }
 
-func containerRunning(t *testing.T, name string) bool {
+func containerRunning(t testing.TB, name string) bool {
 	t.Helper()
 	out, err := dockerOutput(10*time.Second, "inspect", "-f", "{{.State.Running}}", name)
 	return err == nil && out == "true"
 }
 
-func waitTCP(t *testing.T, ip string, port int, timeout time.Duration, logs ...string) {
+func waitTCP(t testing.TB, ip string, port int, timeout time.Duration, logs ...string) {
 	t.Helper()
 	addr := net.JoinHostPort(ip, strconv.Itoa(port))
 	deadline := time.Now().Add(timeout)
@@ -237,7 +245,7 @@ func waitTCP(t *testing.T, ip string, port int, timeout time.Duration, logs ...s
 	t.Fatalf("timed out waiting for %s: %v%s", addr, lastErr, formatLogs(logs))
 }
 
-func waitLog(t *testing.T, container, substr string, timeout time.Duration) {
+func waitLog(t testing.TB, container, substr string, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var lastLogs string
@@ -257,7 +265,7 @@ func waitLog(t *testing.T, container, substr string, timeout time.Duration) {
 	t.Fatalf("timed out waiting for %q in %s logs\n%s", substr, container, lastLogs)
 }
 
-func waitTunnel(t *testing.T, client, targetURL, expectedIP string, timeout time.Duration, logs ...string) {
+func waitTunnel(t testing.TB, client, targetURL, expectedIP string, timeout time.Duration, logs ...string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
@@ -302,7 +310,7 @@ func formatLogs(containers []string) string {
 	return b.String()
 }
 
-func writeConfig(t *testing.T, content string) string {
+func writeConfig(t testing.TB, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
@@ -311,12 +319,12 @@ func writeConfig(t *testing.T, content string) string {
 	return path
 }
 
-func startClient(t *testing.T, network, configPath string, extraMounts ...string) string {
+func startClient(t testing.TB, network, configPath string, extraMounts ...string) string {
 	t.Helper()
 	return startClientWith(t, network, configPath, nil, extraMounts...)
 }
 
-func startClientWith(t *testing.T, network, configPath string, extraOpts []string, extraMounts ...string) string {
+func startClientWith(t testing.TB, network, configPath string, extraOpts []string, extraMounts ...string) string {
 	t.Helper()
 	name := newName("client", "t2s")
 	opts := []string{
@@ -334,7 +342,7 @@ func startClientWith(t *testing.T, network, configPath string, extraOpts []strin
 	return name
 }
 
-func startTarget(t *testing.T, network string, certDirs ...string) (string, string) {
+func startTarget(t testing.TB, network string, certDirs ...string) (string, string) {
 	t.Helper()
 	name := newName("target", "http")
 	opts := []string{"--cap-add", "NET_ADMIN", "-v", e2e.targetBin + ":/target:ro"}
@@ -367,7 +375,7 @@ interface:
 %s`, proxyYAML, route, backendYAML, dnsYAML)
 }
 
-func waitProbe(t *testing.T, client, want string, timeout time.Duration, logs []string, args ...string) {
+func waitProbe(t testing.TB, client, want string, timeout time.Duration, logs []string, args ...string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var lastOut string
@@ -385,7 +393,7 @@ func waitProbe(t *testing.T, client, want string, timeout time.Duration, logs []
 		args, want, lastOut, lastErr, formatLogs(logs))
 }
 
-func waitLookup(t *testing.T, client, name, server, want string, timeout time.Duration, logs ...string) {
+func waitLookup(t testing.TB, client, name, server, want string, timeout time.Duration, logs ...string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	var lastOut string
@@ -402,7 +410,7 @@ func waitLookup(t *testing.T, client, name, server, want string, timeout time.Du
 		name, server, want, lastOut, lastErr, formatLogs(logs))
 }
 
-func writeAuthorizedKeys(t *testing.T, publicKey string) string {
+func writeAuthorizedKeys(t testing.TB, publicKey string) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "authorized_keys"), []byte(publicKey+"\n"), 0o600); err != nil {
@@ -423,7 +431,7 @@ exec /usr/sbin/sshd -D -e -f /dev/null -p 2222 -h /tmp/hostkey \
   -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
   -o UsePAM=no -o PermitTunnel=yes -o AllowTcpForwarding=yes -o PidFile=none`
 
-func interfaceForIP(t *testing.T, container, ip string) string {
+func interfaceForIP(t testing.TB, container, ip string) string {
 	t.Helper()
 	out := mustDocker(t, "exec", container, "ip", "-o", "-4", "addr", "show")
 	for _, line := range strings.Split(out, "\n") {
@@ -436,7 +444,7 @@ func interfaceForIP(t *testing.T, container, ip string) string {
 	return ""
 }
 
-func makeSSHKey(t *testing.T) (keyPath, publicKey string) {
+func makeSSHKey(t testing.TB) (keyPath, publicKey string) {
 	t.Helper()
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -457,7 +465,7 @@ func makeSSHKey(t *testing.T) (keyPath, publicKey string) {
 	return keyPath, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub)))
 }
 
-func makeTestCert(t *testing.T) string {
+func makeTestCert(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
 	now := time.Now()
@@ -515,7 +523,7 @@ func makeTestCert(t *testing.T) string {
 	return dir
 }
 
-func makeDNSTTKey(t *testing.T) (keyDir, pubkey string) {
+func makeDNSTTKey(t testing.TB) (keyDir, pubkey string) {
 	t.Helper()
 	keyDir = t.TempDir()
 	privPath := filepath.Join(keyDir, "server.key")

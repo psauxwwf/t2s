@@ -38,7 +38,7 @@ func TestHelpListsCommandsAndFlags(t *testing.T) {
 	}
 	for _, want := range []string{
 		"serve", "save", "service", "fix",
-		"--config", "--level", "--log-file", "--version",
+		"--config", "--level", "--log-file", "--cpuprofile", "--version",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("help output is missing %q:\n%s", want, stdout)
@@ -137,6 +137,24 @@ func TestWithExitCodePreservesExistingCode(t *testing.T) {
 	var exitErr *exitError
 	if !errors.As(got, &exitErr) || exitErr.code != installCode {
 		t.Fatalf("withExitCode() = %v, want exit code %d", got, installCode)
+	}
+}
+
+func TestStartCPUProfile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cpu.pb.gz")
+	stop, err := startCPUProfile(path)
+	if err != nil {
+		t.Fatalf("startCPUProfile() error = %v", err)
+	}
+	if err := stop(); err != nil {
+		t.Fatalf("stop CPU profile: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat CPU profile: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("CPU profile is empty")
 	}
 }
 

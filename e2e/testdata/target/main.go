@@ -28,6 +28,8 @@ func main() {
 	go serveDNS(":5354", "tcp", net.IPv4(198, 51, 100, 54).To4(), nil)
 	go serveDNS(":5355", "udp", net.IPv4(203, 0, 113, 55).To4(), nil)
 
+	go serveEcho(":9090")
+
 	if *certFile != "" || *keyFile != "" {
 		if *certFile == "" || *keyFile == "" {
 			fmt.Fprintln(os.Stderr, "-cert and -key must be set together")
@@ -57,6 +59,35 @@ func main() {
 	if err := http.ListenAndServe(":8080", mux); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+func serveEcho(addr string) {
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "echo listen %s: %v\n", addr, err)
+		os.Exit(1)
+	}
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			continue
+		}
+		go func(conn net.Conn) {
+			defer conn.Close()
+			buf := make([]byte, 32*1024)
+			for {
+				n, readErr := conn.Read(buf)
+				if n > 0 {
+					if _, writeErr := conn.Write(buf[:n]); writeErr != nil {
+						return
+					}
+				}
+				if readErr != nil {
+					return
+				}
+			}
+		}(conn)
 	}
 }
 
